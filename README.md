@@ -64,8 +64,10 @@ counts remain available in the result's candidate output but the trace has no to
 - **Resuming.** Keep the same state directory. If a previously sent trace is still pending when
   `--wait` expires, `import` exits with code `1` and reports the missing trace IDs in JSON. Rerun
   with the same state to check readback again. An upload that may have been accepted stays pending
-  without being sent again. If state is lost while a trace is pending, another upload can
-  temporarily duplicate raw span rows until ClickHouse merges them.
+  without being sent again. If the destination operator confirms that a specific trace was never
+  accepted, rerun with the same state and `--retry-unconfirmed-trace TRACE_ID` to retry only that
+  pending upload. The CLI checks visibility again before sending it. Losing the state while a
+  trace is pending can cause duplicate raw span rows until ClickHouse merges them.
 - **Retries.** Saved jobs contain only the final attempt of each trial. When the costs and
   completed-trial count are available and the count matches the readable trials, run metadata
   reports discarded spend as `job_retired_attempt_spend`. This total is shared across the job's
