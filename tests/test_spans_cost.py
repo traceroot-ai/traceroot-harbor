@@ -118,3 +118,12 @@ def test_partly_costed_breakdown_pins_unpriced_steps_to_zero(tmp_path):
     assert sum(_counted(b)) == pytest.approx(0.3)  # 0.1 + 0 + residual 0.2
     llm = [x for x in _spans(b) if _get(x, KIND) == "LLM"]
     assert [_get(x, COST) for x in llm if _get(x, COST) is not None].count(0.0) >= 1
+
+
+def test_residual_keeps_the_cost_of_a_root_with_duplicated_tokens(tmp_path):
+    trial = _trial(tmp_path, {"task": "a", "cost": 0.5, "traj": traj([None, None], total=0.2)})
+
+    built = build_trace(trial)
+
+    assert built.cost_case == "B-residual"
+    assert sorted(_counted(built)) == [0.0, 0.0, 0.2, 0.3]

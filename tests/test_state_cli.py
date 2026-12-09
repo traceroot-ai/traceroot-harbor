@@ -3,15 +3,18 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 from unittest.mock import Mock, call
 
 import pytest
 
-from traceroot_harbor import cli
+from traceroot_harbor import cli, upload
 from traceroot_harbor.client import ApiError
 from traceroot_harbor.jobdir import read_job
 from traceroot_harbor.plan import build_plan
-from traceroot_harbor.state import State
+from traceroot_harbor.spans import build_trace
+from traceroot_harbor.state import State, StateBusyError
 from traceroot_harbor.upload import MAX_VERSION_CHANGES, ImportLimitError, import_job
 from traceroot_harbor.verify import DATA, SYNC, VerifyReport, verify_job, verify_partition
 
@@ -115,7 +118,7 @@ class FakeApi:
 
     def register_run(self, body):
         self.runs["r1"] = body
-        return {"evaluation_run_id": "r1"}
+        return {"evaluation_run_id": "r1", "dataset_version_id": body["dataset_version_id"]}
 
     def upsert_result(self, run_id, body):
         self.results[body["test_case_id"]] = body
@@ -212,6 +215,55 @@ def test_oversized_second_partition_fails_before_any_api_write(tmp_path):
     assert api.mock_calls == []
 
 
+def test_oversized_trace_in_later_partition_fails_before_any_api_call(tmp_path, monkeypatch):
+    from .conftest import traj
+
+    job = read_job(
+        write_job(
+            tmp_path,
+            [
+                {"task": "a", "agent": "a"},
+                {"task": "b", "agent": "b", "traj": traj([0.25, 0.25], 0.5)},
+            ],
+        )
+    )
+    plan = build_plan(job)
+    first, second = [build_trace(p.trials[0].trial).request.ByteSize() for p in plan.partitions]
+    assert first < second
+    monkeypatch.setattr(upload, "MAX_TRACE_REQUEST_BYTES", first)
+    api = Mock(wraps=FakeApi(visible=False))
+    state = State(tmp_path / "state", FakeApi.host, FakeApi.fingerprint, job.id)
+
+    with pytest.raises(ImportLimitError, match=rf"has a {second}-byte trace.*--no-traces"):
+        import_job(job, plan, api, state)
+
+    assert api.mock_calls == []
+    assert not state.path.exists()
+
+
+def test_trace_size_limit_does_not_block_results_only_imports(tmp_path, monkeypatch):
+    job = read_job(_job(tmp_path))
+    plan = build_plan(job)
+    api = FakeApi(visible=False)
+    state = State(tmp_path / "st", api.host, api.fingerprint, job.id)
+    monkeypatch.setattr(upload, "MAX_TRACE_REQUEST_BYTES", 1)
+
+    report = import_job(job, plan, api, state, stop_after="results")
+    assert report.stopped_after == "results"
+    assert len(api.results) == 1 and api.posted == 0
+    assert import_job(job, plan, api, state, no_traces=True).sync_ok
+    assert api.posted == 0
+
+
+def test_destination_specific_trace_limit_is_actionable(monkeypatch, tmp_path, capsys):
+    job = _job(tmp_path)
+    api = _failing_post(ApiError(413, "too large"))
+    rc = _run_cli(monkeypatch, tmp_path, api, "import", str(job), "--wait", "0")
+    assert rc == cli.USAGE
+    assert "destination's request limit" in capsys.readouterr().err
+    assert _posted_flags(_saved_state(tmp_path, api)) == [None]
+
+
 # ---------------------------------------------------------------- import never duplicates traces
 def _import(tmp_path, api, **kw):
     from traceroot_harbor.state import State as S
@@ -243,6 +295,41 @@ def test_missing_trace_is_posted_once_and_marked(tmp_path):
     )
 
 
+def test_concurrent_imports_post_once_even_when_first_reply_is_lost(tmp_path, monkeypatch):
+    job_dir = _job(tmp_path)
+    job = read_job(job_dir)
+    plan = build_plan(job)
+    api = FakeApi(visible=False)
+    first = State(tmp_path / "st", api.host, api.fingerprint, job.id)
+    second = State(tmp_path / "st", api.host, api.fingerprint, job.id)
+    posted, release = Event(), Event()
+
+    def post(_payload):
+        api.posted += 1
+        if api.posted == 1:
+            posted.set()
+            assert release.wait(timeout=5)
+        raise ApiError(0, "read timed out")
+
+    monkeypatch.setattr(api, "post_traces", post)
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        active = workers.submit(import_job, job, plan, api, first, wait_seconds=0.0)
+        try:
+            assert posted.wait(timeout=5)
+            with pytest.raises(StateBusyError, match="another import"):
+                import_job(job, plan, api, second, wait_seconds=0.0)
+            assert (
+                _run_cli(monkeypatch, tmp_path, api, "import", str(job_dir), "--wait", "0")
+                == cli.SYNC_INCOMPLETE
+            )
+        finally:
+            release.set()
+        assert not active.result(timeout=5).sync_ok
+
+    assert not import_job(job, plan, api, second, wait_seconds=0.0).sync_ok
+    assert api.posted == 1
+
+
 def test_trace_accepted_earlier_but_pending_is_awaited_not_reposted(tmp_path, monkeypatch):
     from traceroot_harbor.state import State as S
 
@@ -252,6 +339,7 @@ def test_trace_accepted_earlier_but_pending_is_awaited_not_reposted(tmp_path, mo
     state = S(tmp_path / "st", api.host, api.fingerprint, job.id)
     import_job(job, plan, api, state, stop_after="results")  # type: ignore[arg-type]
     state.partition(plan.partitions[0].key)["trials"][job.trials[0].uuid]["trace_posted"] = True
+    state.save()
     calls = {"n": 0}
     visible = FakeApi(visible=True).get_trace
 

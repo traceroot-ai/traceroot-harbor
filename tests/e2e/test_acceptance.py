@@ -12,6 +12,7 @@ import signal
 import subprocess
 import time
 import uuid
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -874,3 +875,37 @@ def test_duplicate_trace_post_only_adds_temporary_raw_rows(ev: dict) -> None:
     assert [x["result_cost"] for x in after] == [x["result_cost"] for x in before]
     assert summ["cost_mask"] == 0b1111 and summ["result_count"] == 4
     verify_ok(p, fx.job_dir, ev)
+
+
+def test_changed_case_input_pins_a_new_dataset_version(tmp_path: Path) -> None:
+    job_dir = tmp_path / "job"
+    shutil.copytree(F.j1().job_dir, job_dir)
+    [lock_path] = job_dir.glob("t_hello__*/lock.json")
+    lock = json.loads(lock_path.read_text())
+    task_dir = tmp_path / "task"
+    lock["task"]["path"] = str(task_dir)
+    lock_path.write_text(json.dumps(lock))
+
+    project = H.new_project("caseinput")
+    with closing(client(project)) as api:
+        first = first_json(import_ok(project, job_dir, "--no-traces").stdout)
+        [first_evaluation] = first["evaluation"].values()
+        first_run = H.read_run(project, first_evaluation["run_id"])
+        first_cases = api.get_version_cases(first_run["dataset_version_id"])
+
+        task_dir.mkdir()
+        instruction = "Write hello and check the first line.\n"
+        (task_dir / "instruction.md").write_text(instruction)
+        second = first_json(import_ok(project, job_dir, "--no-traces").stdout)
+        [second_evaluation] = second["evaluation"].values()
+        second_run = H.read_run(project, second_evaluation["run_id"])
+        second_cases = api.get_version_cases(second_run["dataset_version_id"])
+
+        assert first_run["dataset_version_id"] != second_run["dataset_version_id"]
+        assert first_evaluation["run_id"] != second_evaluation["run_id"]
+        assert instruction in [case["input"] for case in second_cases]
+        assert instruction not in [case["input"] for case in first_cases]
+        assert api.get_version_cases(first_run["dataset_version_id"]) == first_cases
+        replay = first_json(import_ok(project, job_dir, "--no-traces").stdout)
+        [replayed_evaluation] = replay["evaluation"].values()
+        assert replayed_evaluation["run_id"] == second_evaluation["run_id"]

@@ -9,6 +9,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 from .client import ApiError, Client, trace_summary
+from .ids import digest
 from .jobdir import Job
 from .plan import JobPlan, PartitionPlan
 from .spans import BuiltTrace, build_trace
@@ -43,10 +44,22 @@ class ImportReport:
 
 
 MAX_VERSION_CHANGES = 1000  # the public dataset-version endpoint rejects longer change lists
+MAX_TRACE_REQUEST_BYTES = 16 * 1024 * 1024  # TraceRoot's default for an uncompressed trace POST
 
 
 class ImportLimitError(Exception):
-    """The job cannot be imported as one dataset version."""
+    """The requested import exceeds a limit or has incompatible options."""
+
+
+def _version_cases_match(items: list[dict[str, Any]], part: PartitionPlan) -> bool:
+    return {
+        item["test_case_id"]: {
+            "test_case_id": item["test_case_id"],
+            "input": item.get("input"),
+            "metadata": item.get("metadata"),
+        }
+        for item in items
+    } == part.cases
 
 
 def _ensure_version(client: Client, part: PartitionPlan) -> str:
@@ -62,11 +75,10 @@ def _ensure_version(client: Client, part: PartitionPlan) -> str:
         current = dataset.get("current_dataset_version_id")
         stale: list[str] = []
         if current:
-            stale = [
-                i["test_case_id"]
-                for i in client.get_version_cases(current)
-                if i["test_case_id"] not in part.cases
-            ]
+            items = client.get_version_cases(current)
+            if _version_cases_match(items, part):
+                return str(current)
+            stale = [i["test_case_id"] for i in items if i["test_case_id"] not in part.cases]
         changes = desired + [{"op": "delete", "test_case_id": s} for s in sorted(stale)]
         if len(changes) > MAX_VERSION_CHANGES:
             raise ImportLimitError(
@@ -88,7 +100,7 @@ def _ensure_version(client: Client, part: PartitionPlan) -> str:
     raise ApiError(409, "dataset version kept changing while publishing")
 
 
-def _register(client: Client, part: PartitionPlan, version_id: str) -> str:
+def _register(client: Client, part: PartitionPlan, version_id: str) -> tuple[str, str]:
     body = {
         "evaluation_name": part.evaluation_name,
         "evaluation_key": part.evaluation_key,
@@ -110,7 +122,20 @@ def _register(client: Client, part: PartitionPlan, version_id: str) -> str:
         "case_count": len(part.trials),
         "metadata": part.metadata,
     }
-    return str(client.register_run(body)["evaluation_run_id"])
+    response = client.register_run(body)
+    pinned = str(response["dataset_version_id"])
+    if pinned != version_id and not _version_cases_match(client.get_version_cases(pinned), part):
+        # Registration replays the old pin. Keep its results and start a run for the new content.
+        body["client_run_id"] = (
+            "hbrj_" + digest("run-version", part.client_run_id, part.version_idempotency_key)[:48]
+        )
+        response = client.register_run(body)
+        pinned = str(response["dataset_version_id"])
+        if pinned != version_id and not _version_cases_match(
+            client.get_version_cases(pinned), part
+        ):
+            raise ApiError(409, "the evaluation run is pinned to different dataset content")
+    return str(response["evaluation_run_id"]), pinned
 
 
 def _result_body(part: PartitionPlan, tp: Any, with_trace: bool) -> dict[str, Any]:
@@ -209,6 +234,52 @@ def import_job(
                 f"limit of {MAX_VERSION_CHANGES} changes per dataset version; import a smaller job"
             )
 
+    uploads_traces = not no_traces and stop_after not in STAGES[:3]
+    if uploads_traces:
+        # Validate every trial before any API writes. Build one trace at a time
+        # so large jobs do not hold all encoded requests in memory.
+        for part in plan.partitions:
+            for tp in part.trials:
+                size = build_trace(tp.trial).request.ByteSize()
+                if size > MAX_TRACE_REQUEST_BYTES:
+                    raise ImportLimitError(
+                        f"Trial {tp.trial.name} has a {size}-byte trace, exceeding TraceRoot's "
+                        f"default request limit of {MAX_TRACE_REQUEST_BYTES} bytes; "
+                        "rerun with --no-traces to import results only"
+                    )
+
+    with state.locked():
+        if retry_unconfirmed_trace:
+            if not uploads_traces:
+                raise ImportLimitError("--retry-unconfirmed-trace requires trace upload")
+            pending = any(
+                tp.trace_id == retry_unconfirmed_trace
+                and state.partition(part.key)
+                .get("trials", {})
+                .get(tp.trial.uuid, {})
+                .get("trace_posted")
+                for part in plan.partitions
+                for tp in part.trials
+            )
+            if not pending:
+                raise ImportLimitError(
+                    f"Trace {retry_unconfirmed_trace} is not pending in this job's import state"
+                )
+        return _import_locked(
+            plan, client, state, stop_after, no_traces, wait_seconds, retry_unconfirmed_trace, log
+        )
+
+
+def _import_locked(
+    plan: JobPlan,
+    client: Client,
+    state: State,
+    stop_after: str | None,
+    no_traces: bool,
+    wait_seconds: float,
+    retry_unconfirmed_trace: str | None,
+    log: Callable[[str], None],
+) -> ImportReport:
     report = ImportReport([])
     for part in plan.partitions:
         pr = PartitionReport(part.key)
@@ -221,7 +292,12 @@ def import_job(
         if stop_after == "dataset":
             report.stopped_after = "dataset"
             continue
-        pr.run_id = st["run_id"] = _register(client, part, pr.dataset_version_id)
+        pr.run_id, pr.dataset_version_id = _register(client, part, pr.dataset_version_id)
+        st.update(
+            run_id=pr.run_id,
+            dataset_version_id=pr.dataset_version_id,
+            version_idempotency_key=part.version_idempotency_key,
+        )
         state.save()
         pr.stage_reached = "run"
         log(f"run {pr.run_id}")
@@ -262,6 +338,11 @@ def import_job(
                     if exc.request_not_sent or rejected:
                         trial_state.pop("trace_posted", None)
                         state.save()
+                        if exc.status == 413:
+                            raise ImportLimitError(
+                                f"Trace {b.trace_id} exceeds the destination's request limit; "
+                                "use --no-traces to skip trace upload"
+                            ) from exc
                         raise
                     pr.warnings.append(f"{b.trace_id}: trace upload outcome unknown ({exc})")
         pr.stage_reached = "traces"

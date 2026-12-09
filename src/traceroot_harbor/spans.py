@@ -89,7 +89,7 @@ def _descendants(span_id: bytes, children: dict[bytes, list[Span]]) -> list[Span
     return out
 
 
-def _fallback(trial: Trial) -> ResourceSpans:
+def _trial_span(trial: Trial) -> Span:
     start, end = _ns(trial, "start"), _ns(trial, "end")
     span = Span(
         trace_id=bytes.fromhex(trace_id_hex(trial.uuid)),
@@ -104,6 +104,11 @@ def _fallback(trial: Trial) -> ResourceSpans:
     if trial.model:
         _set(span, "llm.model_name", trial.model)
     _set(span, "input.value", trial.task_name)
+    return span
+
+
+def _fallback(trial: Trial) -> ResourceSpans:
+    span = _trial_span(trial)
     _set(span, "output.value", "no trajectory recorded for this trial")
     if trial.n_input_tokens is not None:
         _set(span, TOK_PROMPT, trial.n_input_tokens)
@@ -112,6 +117,28 @@ def _fallback(trial: Trial) -> ResourceSpans:
     if trial.n_cache_tokens is not None:
         _set(span, TOK_CACHE, trial.n_cache_tokens)
     return ResourceSpans(scope_spans=[ScopeSpans(spans=[span])])
+
+
+def _convert_trial_steps(trial: Trial) -> ResourceSpans:
+    """Place step trajectories under one trial root while preserving each subtree."""
+    root = _trial_span(trial)
+    resource_spans = ResourceSpans()
+    for index, name, trajectory in trial.step_trajectories:
+        converted = convert_trajectory(
+            trajectory, trace_seed=f"{trial.uuid}:step:{index}", service_name="harbor"
+        )
+        if not resource_spans.scope_spans:
+            resource_spans.resource.CopyFrom(converted.resource)
+            resource_spans.scope_spans.add(scope=converted.scope_spans[0].scope, spans=[root])
+        for scope in converted.scope_spans:
+            for span in scope.spans:
+                span.trace_id = root.trace_id
+                if not span.parent_span_id:
+                    span.parent_span_id = root.span_id
+                    span.name = name
+                    _set(span, "harbor.step_index", index)
+        resource_spans.scope_spans.extend(converted.scope_spans)
+    return resource_spans
 
 
 def build_trace(trial: Trial) -> BuiltTrace:
@@ -125,7 +152,9 @@ def build_trace(trial: Trial) -> BuiltTrace:
     """
     warnings: list[str] = []
     case = "none"
-    if trial.trajectory:
+    if trial.step_trajectories:
+        rs = _convert_trial_steps(trial)
+    elif trial.trajectory:
         traj = dict(trial.trajectory)
         if trial.subagent_trajectories and not traj.get("subagent_trajectories"):
             traj["subagent_trajectories"] = trial.subagent_trajectories
@@ -162,7 +191,10 @@ def build_trace(trial: Trial) -> BuiltTrace:
                 v = _remove(s, k)
                 if v is not None:
                     _set(s, "harbor." + k.rsplit(".", 1)[-1] + "_total", v)
-            _set(s, OP, "invoke_agent")
+            # The worker ignores cost on invoke_agent spans too. Keep a wrapper's
+            # reported cost when its model-call children supply only tokens.
+            if _get(s, COST) is None:
+                _set(s, OP, "invoke_agent")
     # 2. Make the trial's recorded cost appear exactly once.
     counted = [c for c in (_get(s, COST) for s in spans) if isinstance(c, (int, float))]
     s_total = float(sum(counted)) if counted else None

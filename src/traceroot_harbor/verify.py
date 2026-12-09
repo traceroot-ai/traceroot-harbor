@@ -80,12 +80,15 @@ def verify_partition(
     """
     tag = part.client_run_id[-8:]
     exp = part.expected
+    # TraceRoot stores a trace-derived zero result cost as NULL. The trace
+    # itself still carries the reported zero, which is checked below.
+    zero_trace_costs = sum(tp.trial.cost_usd == 0 and tp.trace_id in built for tp in part.trials)
     want_status = "completed_with_errors" if exp["errored"] else "completed"
     deadline = time.monotonic() + wait_seconds
     summaries: dict[str, dict[str, Any]] = {}
     while True:  # cost, counts and traces settle after ingest; poll until they match
         run = client.read_run(run_id)
-        cost_ok = _cost_matches(run, exp)
+        cost_ok = _cost_matches(run, exp, zero_trace_costs)
         for tid, planned in built.items():
             if tid not in summaries or summaries[tid]["span_count"] < planned.span_count:
                 trace = client.get_trace(tid)
@@ -95,6 +98,7 @@ def verify_partition(
             run["result_count"] == exp["result_count"]
             and cost_ok
             and run["status"] in FINAL_STATUS
+            and run.get("scored_count") == exp["valid_count"]
             and all(
                 tid in summaries and summaries[tid]["span_count"] >= b.span_count
                 for tid, b in built.items()
@@ -135,6 +139,14 @@ def verify_partition(
         dep,
         f"expected {exp['errored']}, got {run['errored_count']}",
     )
+    if counted and run["status"] in FINAL_STATUS:
+        scored = run.get("scored_count")
+        rep.add(
+            f"{tag} scored_count",
+            scored == exp["valid_count"],
+            DATA,
+            f"expected {exp['valid_count']}, got {scored}",
+        )
     scores = _scores(run)
     for name in part.scorer_names:
         want_n, want_mean = exp["reward_valid_count"][name], exp["reward_valid_mean"][name]
@@ -162,12 +174,14 @@ def verify_partition(
         )
     if exp["cost_total"] is not None:
         m = _metrics(run).get("cost")
-        got_total = None if not m or m.get("value") is None else m["value"] * m["observed_count"]
+        got_count = m["observed_count"] if m else 0
+        got_total = 0 if not m or m.get("value") is None else m["value"] * got_count
         rep.add(
             f"{tag} cost total",
             cost_ok,
             dep,
-            f"expected {exp['cost_total']} over {exp['cost_observed']}; got {got_total}",
+            f"expected {exp['cost_total']} across {exp['cost_observed'] - zero_trace_costs}"
+            f" to {exp['cost_observed']} observations, got {got_total} across {got_count}",
         )
     for b in built.values():
         if b.cost_case == "B-conflict":
@@ -196,16 +210,17 @@ def verify_partition(
             )
 
 
-def _cost_matches(run: dict[str, Any], exp: dict[str, Any]) -> bool:
+def _cost_matches(run: dict[str, Any], exp: dict[str, Any], zero_trace_costs: int) -> bool:
     if exp["cost_total"] is None:
         return True
-    m = _metrics(run).get("cost")
-    return bool(
-        m
-        and m.get("value") is not None
-        and m["observed_count"] == exp["cost_observed"]
-        and _close(m["value"] * m["observed_count"], exp["cost_total"])
-    )
+    metric = _metrics(run).get("cost")
+    observed = metric["observed_count"] if metric else 0
+    if not exp["cost_observed"] - zero_trace_costs <= observed <= exp["cost_observed"]:
+        return False
+    if observed == 0:
+        return exp["cost_total"] == 0 and (metric is None or metric.get("value") is None)
+    value = metric.get("value") if metric else None
+    return value is not None and _close(value * observed, exp["cost_total"])
 
 
 def verify_job(
@@ -240,13 +255,23 @@ def verify_job(
             f"Harbor job cost {job.cost_usd} is below the trials' {sum(trial_costs)}",
         )
     for part in plan.partitions:
-        run_id = state.partition(part.key).get("run_id")
+        saved = state.partition(part.key)
+        run_id = saved.get("run_id")
         if not run_id:
             rep.add(
                 f"{part.client_run_id[-8:]} run known",
                 False,
                 SYNC,
                 "no run recorded; run import first",
+            )
+            continue
+        version_key = saved.get("version_idempotency_key")
+        if version_key is not None and version_key != part.version_idempotency_key:
+            rep.add(
+                f"{part.client_run_id[-8:]} dataset version",
+                False,
+                SYNC,
+                "saved run uses different case content. Run import first.",
             )
             continue
         built = {tp.trace_id: build_trace(tp.trial) for tp in part.trials} if check_traces else {}

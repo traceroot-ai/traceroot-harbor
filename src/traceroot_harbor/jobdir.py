@@ -47,6 +47,7 @@ class Trial:
     # A reward map was recorded but none of its values is a number.
     rewards_unusable: bool = False
     reward_keys: tuple[str, ...] = ()  # every reward name Harbor wrote, numeric or not
+    step_trajectories: list[tuple[int, str, dict[str, Any]]] = field(default_factory=list)
 
     @property
     def exception_types(self) -> list[str]:
@@ -81,6 +82,11 @@ class Job:
     @property
     def stats(self) -> dict[str, Any]:
         return _obj(self.result.get("stats"))
+
+    @property
+    def unfinished(self) -> bool:
+        """Harbor writes null until completion. Older saves can omit the field."""
+        return "finished_at" in self.result and self.result["finished_at"] is None
 
     @property
     def trial_count_mismatch(self) -> str | None:
@@ -177,20 +183,20 @@ def _recorded_exceptions(raw: dict[str, Any]) -> list[dict[str, Any]]:
 
 
 def _read_trajectories(
-    trial_dir: Path, warnings: list[str]
+    agent_dir: Path, warnings: list[str]
 ) -> tuple[dict[str, Any] | None, list[dict[str, Any]]]:
-    main = trial_dir / "agent" / "trajectory.json"
+    main = agent_dir / "trajectory.json"
     trajectory: dict[str, Any] | None = None
-    if main.is_file():
+    if not main.is_symlink() and main.is_file():
         try:
             data = json.loads(main.read_text(encoding="utf-8"))
             trajectory = data if isinstance(data, dict) else None
         except (OSError, ValueError, RecursionError):
             warnings.append("trajectory.json is unreadable; importing without it")
     subs: list[dict[str, Any]] = []
-    for path in (
-        sorted((trial_dir / "agent").glob("trajectory.*.json")) if main.parent.is_dir() else []
-    ):
+    for path in sorted(agent_dir.glob("trajectory.*.json")):
+        if path.is_symlink():
+            continue
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, ValueError, RecursionError):
@@ -199,6 +205,54 @@ def _read_trajectories(
         if isinstance(data, dict):
             subs.append(data)
     return trajectory, subs
+
+
+def _read_step_trajectories(
+    trial_dir: Path, step_results: Any, resumes: bool, warnings: list[str]
+) -> list[tuple[int, str, dict[str, Any]]]:
+    if not isinstance(step_results, list):
+        return []
+    trajectories: list[tuple[int, str, dict[str, Any]]] = []
+    for index, step in enumerate(step_results, start=1):
+        name = _obj(step).get("step_name")
+        if not isinstance(name, str) or name in {"", ".", ".."} or "/" in name or "\\" in name:
+            continue
+        relative = Path("steps", name, "agent")
+        agent_dir = trial_dir / relative
+        try:
+            if agent_dir.resolve() != trial_dir.resolve() / relative:
+                warnings.append(f"step {index}: redirected agent directory was skipped")
+                continue
+        except (OSError, RuntimeError, ValueError):
+            warnings.append(f"step {index}: agent directory was unreadable")
+            continue
+        trajectory, subs = _read_trajectories(agent_dir, warnings)
+        if not trajectory:
+            continue
+        if subs and not trajectory.get("subagent_trajectories"):
+            trajectory["subagent_trajectories"] = subs
+        if resumes and trajectories:
+            previous_index, previous_name, previous = trajectories[-1]
+            if _extends_session(previous, trajectory):
+                # Harbor can save cumulative snapshots of a resumed session.
+                # The latest snapshot already contains the previous model calls.
+                trajectories[-1] = (previous_index, previous_name, trajectory)
+                continue
+        trajectories.append((index, name, trajectory))
+    return trajectories
+
+
+def _extends_session(previous: dict[str, Any], current: dict[str, Any]) -> bool:
+    session = previous.get("session_id")
+    old_steps, new_steps = previous.get("steps"), current.get("steps")
+    return bool(
+        session
+        and current.get("session_id") == session
+        and isinstance(old_steps, list)
+        and old_steps
+        and isinstance(new_steps, list)
+        and new_steps[: len(old_steps)] == old_steps
+    )
 
 
 def _task_lock_for(
@@ -255,8 +309,11 @@ def _trial_from(
         reward_valid = bool(rewards) and not exceptions
         warnings.append("result has no reward_valid; validity inferred from exceptions")
     cost, n_in, n_cache, n_out = _agent_totals(raw)
-    trajectory, subs = _read_trajectories(trial_dir, warnings)
+    trajectory, subs = _read_trajectories(trial_dir / "agent", warnings)
     agent_cfg = _obj(_obj(raw.get("config")).get("agent"))
+    step_trajectories = _read_step_trajectories(
+        trial_dir, raw.get("step_results"), agent_cfg.get("resume_trajectory") is True, warnings
+    )
     task_name = str(raw.get("task_name") or "")
     return Trial(
         dir=trial_dir,
@@ -285,6 +342,7 @@ def _trial_from(
         warnings=warnings,
         rewards_unusable=rewards_unusable,
         reward_keys=reward_keys,
+        step_trajectories=step_trajectories,
     )
 
 

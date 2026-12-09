@@ -110,3 +110,6 @@ traceroot-harbor verify "$job_dir" --state-dir "$state" --wait 180 --json
 Check for `sync.complete: true` and `verify.exit_code: 0` in the import output.
 In **Evaluations**, open the imported trace and compare its token counts and
 cost with the saved trial.
+
+To run the entire end-to-end suite, see the
+[acceptance suite setup](acceptance-suite.md).
