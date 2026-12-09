@@ -49,3 +49,25 @@ Open **Evaluations** in the destination project to see the imported run.
 - [CLI options and exit codes](doc/cli-reference.md)
 - [Import behavior, limits, and recovery](doc/import-behavior.md)
 - [Import your first Harbor job](doc/import-your-first-harbor-job.md)
+
+## Harbor agent import examples
+
+These examples cover four [pre-integrated Harbor agents](https://docs.harborframework.com/agents/pre-integrated-agents).
+
+Use [Harbor's Quick start](https://docs.harborframework.com/getting-started/quick-start)
+to create a finished job. Each import example uses `./jobs/<agent>-smoke`. Replace
+that path with your saved job directory as needed, and use the project settings
+from [Quick start](#quick-start).
+
+To verify an agent, first confirm the saved Harbor trial completed a model call.
+A successful import reports `sync.complete: true` and `verify.exit_code: 0` in JSON.
+Compare the trial results and available trace steps with the saved job in
+**Evaluations**. Trials without a trajectory get a
+[minimal trace](doc/import-behavior.md#cost-and-tokens).
+
+| Harbor agent | TraceRoot import |
+| --- | --- |
+| [`codex`](docs/agent-harnesses/codex.md) | Verified with [Codex J2](tests/e2e/README.md) |
+| [`claude-code`](docs/agent-harnesses/claude-code.md) | Pending |
+| [`pi`](docs/agent-harnesses/pi.md) | Pending |
+| [`opencode`](docs/agent-harnesses/opencode.md) | Pending |
