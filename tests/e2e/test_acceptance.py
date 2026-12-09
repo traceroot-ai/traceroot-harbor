@@ -503,7 +503,19 @@ def test_R8_traces_before_complete(ev: dict) -> None:
     run = H.read_run(p2, H.db_results(p2)[0]["run_id"])
     out = first_json(r.stdout)
     ev["M2"] = {"rc": r.returncode, "run_status": run["status"], "sync": out["sync"]}
-    assert r.returncode == 1 and run["status"] == "running" and out["sync"]["missing_traces"]
+    assert r.returncode == 1 and run["status"] == "running"
+    (withheld_trace,) = out["sync"]["missing_traces"]
+
+    resumed = H.cli(p2, "import", str(fx.job_dir), "--wait", "0", "--json")
+    assert resumed.returncode == 1
+    assert first_json(resumed.stdout)["sync"]["missing_traces"] == [withheld_trace]
+    assert "pending confirmation" in resumed.stderr
+
+    # M2 deliberately withheld the POST, so this test knows it is safe to retry that trace.
+    recovered = import_ok(p2, fx.job_dir, "--retry-unconfirmed-trace", withheld_trace)
+    ev["M2"]["recovered"] = first_json(recovered.stdout)["sync"]
+    assert ev["M2"]["recovered"]["complete"] is True
+    verify_ok(p2, fx.job_dir, ev, "M2_verify_after_recovery")
 
 
 # ------------------------------------------------------------------ R9a / R9b
