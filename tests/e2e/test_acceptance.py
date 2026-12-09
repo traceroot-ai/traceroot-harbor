@@ -10,7 +10,6 @@ import os
 import shutil
 import signal
 import subprocess
-import sys
 import time
 import uuid
 from pathlib import Path
@@ -124,28 +123,12 @@ def test_R2_interrupt_and_resume(ev: dict) -> None:
         r = H.cli(p1, "import", str(fx.job_dir), "--stop-after", stage)
         codes[stage] = r.returncode
         assert r.returncode == 1, f"{stage}: {r.stdout[-500:]} {r.stderr[-500:]}"
-    # SIGKILL after some traces are visible
-    env = {**p1.env}
-    proc = subprocess.Popen(
-        [sys.executable, "-m", "traceroot_harbor.cli", "import", str(fx.job_dir), "--state-dir", str(p1.state_dir)],
-        env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-    )  # fmt: skip
-    killed_at = None
-    deadline = time.time() + 120
-    while time.time() < deadline and proc.poll() is None:
-        seen = int(
-            H.chq(f"select uniqExact(trace_id) from spans where project_id='{p1.project_id}'")
-        )
-        if seen >= 3:
-            proc.send_signal(signal.SIGKILL)
-            killed_at = seen
-            break
-        time.sleep(0.2)
-    proc.wait()
-    assert killed_at is not None, (
-        "importer finished before the kill: harness could not interrupt it"
-    )
-    assert proc.returncode == -signal.SIGKILL
+    # Kill after a known successful POST. R8 covers a POST with an unconfirmed outcome.
+    receipt = p1.state_dir / "interruption.json"
+    interrupted = H.cli(p1, "import", str(fx.job_dir), mutant="interrupt", mutant_out=receipt)
+    assert interrupted.returncode == -signal.SIGKILL, interrupted.stderr[-800:]
+    accepted = json.loads(receipt.read_text())["accepted"]
+    assert accepted == 3
     mid = H.read_run(p1, H.db_results(p1)[0]["run_id"])
     assert mid["status"] == "running", "run must stay running until every trace is visible"
     final = H.cli(p1, "import", str(fx.job_dir), "--json")
@@ -156,7 +139,7 @@ def test_R2_interrupt_and_resume(ev: dict) -> None:
     verify_ok(p1, fx.job_dir, ev, "verify_resumed")
     settle(p1, spans), settle(p2, spans)
     a, b = normalized(p1, n), normalized(p2, n)
-    ev.update(exit_codes=codes, killed_after_visible_traces=killed_at, p1=a["summary"], p2=b["summary"],
+    ev.update(exit_codes=codes, killed_after_accepted_traces=accepted, p1=a["summary"], p2=b["summary"],
               results=len(a["results"]), run_status_mid=mid["status"])  # fmt: skip
     assert a == b, "resumed import must equal the uninterrupted twin"
     assert a["summary"]["result_count"] == n and a["summary"]["bit_mask"] == 2**n - 1

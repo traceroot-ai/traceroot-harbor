@@ -1,6 +1,6 @@
 """Test-package mutants: wrap the importer in-process. NOT product flags.
 
-usage: python mutants.py M1|M2|M3|M4|M5|M6 <traceroot-harbor args...>
+usage: python mutants.py M1|M2|M3|M4|M5|M6|interrupt <traceroot-harbor args...>
 Env HBR_MUTANT_OUT: file receiving a JSON record of what was mutated.
 """
 
@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import os
+import signal
 import sys
 from typing import Any
 
@@ -125,7 +126,32 @@ def m6() -> None:  # drop the explicit zero on LLM spans, so a list price is der
     upload.build_trace = build
 
 
-MUT = {"M6": m6, "M1": m1, "M2": m2, "M3": m3, "M4": m4, "M5": m5}
+def interrupt_after_upload() -> None:
+    """Kill the test importer after the third successful trace response."""
+    original = Client.post_traces
+    accepted = 0
+
+    def post(self: Client, payload: bytes) -> Any:
+        nonlocal accepted
+        response = original(self, payload)
+        accepted += 1
+        if accepted == 3:
+            _record(accepted=accepted)
+            os.kill(os.getpid(), signal.SIGKILL)
+        return response
+
+    Client.post_traces = post  # type: ignore[method-assign]
+
+
+MUT = {
+    "M6": m6,
+    "M1": m1,
+    "M2": m2,
+    "M3": m3,
+    "M4": m4,
+    "M5": m5,
+    "interrupt": interrupt_after_upload,
+}
 
 if __name__ == "__main__":
     MUT[sys.argv[1]]()
