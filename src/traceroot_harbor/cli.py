@@ -101,6 +101,12 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "import" and args.dry_run:
         print(plan.to_json())
         return OK
+    if mismatch := job.trial_count_mismatch:
+        print(
+            f"error: {mismatch} Check or re-copy the saved Harbor job before retrying.",
+            file=sys.stderr,
+        )
+        return DATA_MISMATCH
     client = _client()
     state = State(
         Path(args.state_dir) if args.state_dir else default_state_dir(),

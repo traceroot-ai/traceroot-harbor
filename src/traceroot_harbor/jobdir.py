@@ -83,6 +83,17 @@ class Job:
         return _obj(self.result.get("stats"))
 
     @property
+    def trial_count_mismatch(self) -> str | None:
+        """Describe a mismatch when Harbor recorded a valid completed-trial count."""
+        completed = self.stats.get("n_completed_trials")
+        if type(completed) is int and completed >= 0 and completed != len(self.trials):
+            return (
+                f"Trial count mismatch: {len(self.trials)} readable trial results out of "
+                f"{completed} completed trials recorded in n_completed_trials."
+            )
+        return None
+
+    @property
     def n_retries(self) -> int:
         return int(self.stats.get("n_retries") or 0)
 

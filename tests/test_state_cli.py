@@ -169,6 +169,22 @@ def test_import_json_is_one_document_with_the_verification_inside(monkeypatch, t
     assert rc == 0 and doc["sync"]["complete"] is True and doc["verify"]["exit_code"] == 0
 
 
+@pytest.mark.parametrize("command", ["import", "verify"])
+def test_completed_trial_count_mismatch_fails_before_api_access(
+    command, monkeypatch, tmp_path, capsys
+):
+    job = write_job(tmp_path, [{"task": "first"}, {"task": "second"}])
+    (job / "second__1" / "result.json").unlink()
+    connect = Mock(side_effect=AssertionError("partial job must not reach the API"))
+    monkeypatch.setattr(cli, "_client", connect)
+
+    rc = cli.main([command, str(job)])
+
+    assert rc == cli.DATA_MISMATCH
+    assert "1 readable trial results out of 2 completed trials" in capsys.readouterr().err
+    connect.assert_not_called()
+
+
 def test_no_traces_import_still_verifies_results(monkeypatch, tmp_path, capsys):
     api = FakeApi()
     job = _job(tmp_path)
@@ -249,11 +265,11 @@ def test_trace_accepted_earlier_but_pending_is_awaited_not_reposted(tmp_path, mo
     assert api.posted == 0
 
 
-def _failing_post(status):
+def _failing_post(error):
     api = FakeApi(visible=False)
 
     def post(_payload):
-        raise ApiError(status, "x")
+        raise error
 
     api.post_traces = post  # type: ignore[method-assign]
     return api
@@ -273,18 +289,48 @@ def _posted_flags(state):
     ]
 
 
-def test_lost_reply_keeps_the_trace_marked_so_the_next_run_waits(tmp_path):
-    api = _failing_post(0)  # transport error: the server may have accepted the trace
-    with pytest.raises(ApiError):
-        _import(tmp_path, api)
+@pytest.mark.parametrize("status", [None, 0, 408, 499, 503])
+def test_pending_trace_is_not_reposted_after_timeout(status, monkeypatch, tmp_path, capsys):
+    job = _job(tmp_path)
+    api = FakeApi(visible=False)
+
+    def post(_payload):
+        api.posted += 1
+        if status is not None:
+            raise ApiError(status, "response missing or inconclusive")
+
+    monkeypatch.setattr(api, "post_traces", post)
+    args = ("import", str(job), "--json", "--wait", "0")
+    for attempt in range(2):
+        assert _run_cli(monkeypatch, tmp_path, api, *args) == cli.SYNC_INCOMPLETE
+        out = capsys.readouterr()
+        doc = json.loads(out.out)
+        assert doc["sync"]["complete"] is False
+        assert len(doc["sync"]["missing_traces"]) == 1
+        assert "pending confirmation" in out.err
+        if attempt == 0 and status is not None:
+            assert any("trace upload outcome unknown" in warning for warning in doc["warnings"])
+    assert api.posted == 1
     assert _posted_flags(_saved_state(tmp_path, api)) == [True]
 
+    api.visible = True
+    assert _run_cli(monkeypatch, tmp_path, api, *args) == cli.OK
+    assert json.loads(capsys.readouterr().out)["sync"]["complete"] is True
+    assert api.posted == 1
 
-def test_refused_trace_is_not_marked_as_posted(tmp_path):
-    api = _failing_post(400)
-    with pytest.raises(ApiError):
-        _import(tmp_path, api)
+
+@pytest.mark.parametrize(
+    "error", [ApiError(400, "refused"), ApiError(0, "connect failed", request_not_sent=True)]
+)
+def test_trace_known_not_accepted_can_be_retried(error, monkeypatch, tmp_path):
+    job = _job(tmp_path)
+    api = _failing_post(error)
+    args = ("import", str(job), "--wait", "0")
+    assert _run_cli(monkeypatch, tmp_path, api, *args) == cli.SYNC_INCOMPLETE
     assert _posted_flags(_saved_state(tmp_path, api)) == [None]
+    next_api = FakeApi(visible=False)
+    assert _run_cli(monkeypatch, tmp_path, next_api, *args) == cli.SYNC_INCOMPLETE
+    assert next_api.posted == 1
 
 
 # ---------------------------------------------------------------- verify classification

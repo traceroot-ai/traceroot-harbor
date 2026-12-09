@@ -66,20 +66,30 @@ def test_api_error_carries_the_server_detail_and_auth_flag():
     assert e.value.detail == "scope missing" and e.value.is_auth_failure
 
 
-def test_trace_post_is_not_resent_after_an_ambiguous_failure(monkeypatch):
-    monkeypatch.setattr("time.sleep", lambda _s: None)
-    for outcome in (httpx.Response(503), httpx.ConnectError("lost")):
-        calls = []
+@pytest.mark.parametrize(
+    ("outcome", "request_not_sent"),
+    [
+        (httpx.Response(503), False),
+        (httpx.ReadTimeout("lost reply"), False),
+        (httpx.WriteTimeout("write interrupted"), False),
+        (httpx.ConnectError("connection failed"), True),
+        (httpx.ConnectTimeout("connection timed out"), True),
+        (httpx.PoolTimeout("no connection available"), True),
+    ],
+)
+def test_trace_post_classifies_failures_without_retrying(outcome, request_not_sent):
+    calls = []
 
-        def handler(req, outcome=outcome, calls=calls):
-            calls.append(1)
-            if isinstance(outcome, Exception):
-                raise outcome
-            return outcome
+    def handler(req):
+        calls.append(1)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
 
-        with pytest.raises(ApiError):
-            _client(handler).post_traces(b"x")
-        assert len(calls) == 1, "the server may have accepted it: never resend blindly"
+    with pytest.raises(ApiError) as exc:
+        _client(handler).post_traces(b"x")
+    assert len(calls) == 1
+    assert exc.value.request_not_sent is request_not_sent
 
 
 def test_trace_post_is_resent_only_when_the_server_refused_it(monkeypatch):
