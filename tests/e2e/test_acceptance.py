@@ -702,7 +702,7 @@ def test_R9_real_codex_job(ev: dict) -> None:
     job = H.WORK / "fixtures" / "J2" / "jobs" / "J2"
     if not job.exists():
         pytest.skip(
-            "J2 not generated. Follow 'Reproduce J2 with Harbor and Codex' in the integration README."
+            "J2 not generated. See doc/acceptance-tests.md to reproduce it with Harbor and Codex."
         )
     trial = read_job(job).trials[0]
     p = H.new_project("r9j2")
