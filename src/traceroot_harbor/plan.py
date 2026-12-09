@@ -174,11 +174,8 @@ def build_plan(job: Job) -> JobPlan:
             "Invalid n_completed_trials: expected a non-negative integer. "
             "Retired-attempt spend is unknown."
         )
-    elif len(job.trials) != completed:
-        warnings.append(
-            f"Trial count mismatch: {len(job.trials)} readable trial results out of "
-            f"{completed} completed trials recorded in n_completed_trials. Retired-attempt spend is unknown."
-        )
+    elif mismatch := job.trial_count_mismatch:
+        warnings.append(f"{mismatch} Retired-attempt spend is unknown.")
     elif job.cost_usd is not None and all_costs:
         job_retired = max(0.0, job.cost_usd - float(sum(all_costs)))
     partitions: list[PartitionPlan] = []
