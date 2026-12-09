@@ -64,6 +64,11 @@ def _parser() -> argparse.ArgumentParser:
     im.add_argument("--stop-after", choices=STAGES)
     im.add_argument("--state-dir")
     im.add_argument(
+        "--retry-unconfirmed-trace",
+        metavar="TRACE_ID",
+        help="retry one pending trace after confirming TraceRoot did not accept it",
+    )
+    im.add_argument(
         "--wait", type=_seconds, default=120.0, help="seconds to wait for traces to be readable"
     )
     im.add_argument("--json", action="store_true")
@@ -116,6 +121,21 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         if args.cmd == "import":
+            retry_trace = args.retry_unconfirmed_trace
+            if retry_trace:
+                if args.no_traces or args.stop_after in STAGES[:3]:
+                    return _usage("--retry-unconfirmed-trace requires trace upload")
+                trial_state: dict[str, Any] = next(
+                    (
+                        state.partition(part.key).get("trials", {}).get(trial.trial.uuid, {})
+                        for part in plan.partitions
+                        for trial in part.trials
+                        if trial.trace_id == retry_trace
+                    ),
+                    {},
+                )
+                if not trial_state.get("trace_posted"):
+                    return _usage(f"Trace {retry_trace} is not pending in this job's import state")
             report = import_job(
                 job,
                 plan,
@@ -124,6 +144,7 @@ def main(argv: list[str] | None = None) -> int:
                 stop_after=args.stop_after,
                 no_traces=args.no_traces,
                 wait_seconds=args.wait,
+                retry_unconfirmed_trace=retry_trace,
                 log=lambda m: print(m, file=sys.stderr),
             )
             out = {

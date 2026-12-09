@@ -183,6 +183,7 @@ def import_job(
     stop_after: str | None = None,
     no_traces: bool = False,
     wait_seconds: float = 120.0,
+    retry_unconfirmed_trace: str | None = None,
     log: Callable[[str], None] = lambda _m: None,
 ) -> ImportReport:
     """Import a planned job: dataset version, run, results, traces, then complete the run.
@@ -195,6 +196,7 @@ def import_job(
         stop_after: stop after this stage (dataset, run, results, traces).
         no_traces: skip trace upload.
         wait_seconds: how long to wait for traces to become readable.
+        retry_unconfirmed_trace: the pending trace the operator confirmed was not accepted.
         log: progress callback.
 
     Returns:
@@ -244,7 +246,9 @@ def import_job(
                 pr.warnings += [f"{tp.trial.name}: {w}" for w in b.warnings]
                 pr.cost_cases[b.cost_case] = pr.cost_cases.get(b.cost_case, 0) + 1
                 trial_state = st["trials"][tp.trial.uuid]
-                if trial_state.get("trace_posted") or _already_visible(client, b):
+                if trial_state.get("trace_posted") and b.trace_id != retry_unconfirmed_trace:
+                    continue
+                if _already_visible(client, b):
                     continue
                 payload = b.request.SerializeToString()
                 # Persist before sending. Resume can poll for this trace even if the reply is lost.

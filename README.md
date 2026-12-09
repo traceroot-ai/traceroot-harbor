@@ -79,6 +79,9 @@ recorded usage, because TraceRoot derives a result's cost from its trace.
   If a previously sent trace is still pending when `--wait` expires, `import` exits with code
   `1` and reports the missing trace IDs in JSON. Rerun with the same state to check readback
   again. An upload that may have been accepted stays pending without being sent again.
+  If the destination operator confirms that a specific trace was never accepted, rerun
+  `import` with the same state and `--retry-unconfirmed-trace TRACE_ID` to retry only that
+  pending upload. The CLI checks visibility again before sending it.
   If the same trace is accepted twice anyway (for example the state file was lost while ingest was
   still pending), the raw span table holds duplicate rows until ClickHouse merges them. Everything
   TraceRoot shows is unaffected (trace readback, result cost, run summary and `verify` still

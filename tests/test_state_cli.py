@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import json
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -331,6 +331,58 @@ def test_trace_known_not_accepted_can_be_retried(error, monkeypatch, tmp_path):
     next_api = FakeApi(visible=False)
     assert _run_cli(monkeypatch, tmp_path, next_api, *args) == cli.SYNC_INCOMPLETE
     assert next_api.posted == 1
+
+
+@pytest.mark.parametrize("visible", [False, True])
+def test_explicit_retry_rechecks_visibility_and_sends_only_the_selected_trace(
+    visible, monkeypatch, tmp_path
+):
+    from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
+
+    job_dir = write_job(tmp_path, [{"task": "first"}, {"task": "second"}])
+    job = read_job(job_dir)
+    part = build_plan(job).partitions[0]
+    first, second = part.trials
+    api = FakeApi(visible=visible)
+    state = State(tmp_path / "st", api.host, api.fingerprint, job.id)
+    state.partition(part.key)["trials"] = {
+        t.trial.uuid: {"trace_posted": True} for t in (first, second)
+    }
+    state.save()
+    sent = []
+
+    def post(payload):
+        request = ExportTraceServiceRequest.FromString(payload)
+        sent.append(request.resource_spans[0].scope_spans[0].spans[0].trace_id.hex())
+
+    monkeypatch.setattr(api, "post_traces", post)
+    args = ("import", str(job_dir), "--stop-after", "traces")
+    assert _run_cli(monkeypatch, tmp_path, api, *args) == cli.SYNC_INCOMPLETE
+    assert sent == []
+    assert (
+        _run_cli(monkeypatch, tmp_path, api, *args, "--retry-unconfirmed-trace", first.trace_id)
+        == cli.SYNC_INCOMPLETE
+    )
+    assert sent == ([] if visible else [first.trace_id])
+
+
+def test_explicit_retry_rejects_a_trace_without_a_pending_upload(monkeypatch, tmp_path, capsys):
+    job_dir = _job(tmp_path)
+    trace = build_plan(read_job(job_dir)).partitions[0].trials[0]
+    api = Mock(wraps=FakeApi())
+    api.host, api.fingerprint = FakeApi.host, FakeApi.fingerprint
+    rc = _run_cli(
+        monkeypatch,
+        tmp_path,
+        api,
+        "import",
+        str(job_dir),
+        "--retry-unconfirmed-trace",
+        trace.trace_id,
+    )
+    assert rc == cli.USAGE
+    assert "not pending" in capsys.readouterr().err
+    assert api.mock_calls == [call.close()]
 
 
 # ---------------------------------------------------------------- verify classification
