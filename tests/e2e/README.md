@@ -1,13 +1,9 @@
-# Acceptance tests and Codex J2 reproduction
+# Reproduce and verify a real Codex job (J2)
 
-Install the development dependencies with `python -m pip install -e '.[dev]'` and run
-`python -m pytest` from the repository root for unit tests. To validate a real model call,
-generate the J2 fixture below. Only the fixture generation step calls OpenAI.
+Use Python 3.12, Docker with Linux containers, and `jq`. Run the commands from
+the repository root in the same Bash or zsh session.
 
-## Reproduce J2 with Harbor and Codex
-
-Use Python 3.12, Docker with Linux containers, and `jq`. Run the blocks in the same Bash
-or zsh shell, starting at the checkout root. Keep the scratch directory to reuse the job.
+## Set up Harbor and the importer
 
 ```bash
 export HBR_E2E_WORK="$(mktemp -d)"
@@ -19,9 +15,10 @@ python -m venv "$HBR_E2E_WORK/harbor"
 export HBR_HARBOR_BIN="$HBR_E2E_WORK/harbor/bin/harbor"
 ```
 
-Build the [J2 image](../tests/e2e/codex/Dockerfile) once so Harbor can skip Codex installation
-during the trial. If the model endpoint requires a proxy CA, set `HBR_PROXY_CA_CERT` to its
-public certificate. The file must not contain a private key.
+## Build the Codex image and check setup
+
+If your network requires a proxy CA, set `HBR_PROXY_CA_CERT` to the path of its
+public certificate before running the [image build](codex/Dockerfile).
 
 ```bash
 docker build -t traceroot-harbor-j2:local tests/e2e/codex
@@ -51,9 +48,10 @@ jq -e 'select(.exception_info == null) | .agent_info.version' \
   "$HBR_E2E_WORK"/preflight/codex-setup/*/result.json
 ```
 
-When the key-free preflight prints the Codex version, run the next block **once** with an
-OpenAI key for `gpt-5-mini`. This is one billable trial with no trial retries. Codex may make
-multiple calls to write `hello` to `/app/hello.txt`.
+## Run one Codex trial
+
+After the preflight prints the Codex version, run the trial with your OpenAI API
+key. This step incurs model charges.
 
 ```bash
 (
@@ -73,8 +71,7 @@ multiple calls to write `hello` to `/app/hello.txt`.
 )
 ```
 
-Check the saved trial before importing. The command must print positive input tokens,
-output tokens and estimated cost. If it fails, stop and inspect the trial's `exception_info`.
+## Check the saved usage and cost
 
 ```bash
 jq -e 'select(.agent_info.model_info.name == "gpt-5-mini" and .exception_info == null
@@ -84,14 +81,19 @@ jq -e 'select(.agent_info.model_info.name == "gpt-5-mini" and .exception_info ==
   traceroot-harbor plan "$job_dir"
 ```
 
-## Verify the saved job on staging
+The command checks that the verifier passed and the saved trial recorded positive
+input tokens, output tokens, and cost.
 
-Use a staging **project** key. Confirm the workspace and project in the response before
-uploading. The import sends the task, scores and trajectory to that project.
+## Import and verify in TraceRoot
+
+Enter your TraceRoot URL and destination project's API key. Check the workspace
+and project in the output before importing.
 
 ```bash
-export TRACEROOT_HOST_URL=https://staging.traceroot.ai
-printf 'TraceRoot staging project key (input hidden): ' >&2
+printf 'TraceRoot URL: ' >&2
+IFS= read -r TRACEROOT_HOST_URL
+export TRACEROOT_HOST_URL="${TRACEROOT_HOST_URL%/}"
+printf 'TraceRoot project key (input hidden): ' >&2
 IFS= read -rs TRACEROOT_API_KEY
 printf '\n' >&2
 export TRACEROOT_API_KEY
@@ -100,27 +102,11 @@ printf 'Authorization: Bearer %s\n' "$TRACEROOT_API_KEY" |
 ```
 
 ```bash
-state="$HBR_E2E_WORK/state-staging"
+state="$HBR_E2E_WORK/state-import"
 traceroot-harbor import "$job_dir" --state-dir "$state" --wait 180 --json
 traceroot-harbor verify "$job_dir" --state-dir "$state" --wait 180 --json
 ```
 
-Expect `sync.complete` to be `true`, `sync.missing_traces` to be empty, and `verify` to return
-`exit_code: 0`. In **Evaluations**, open the Codex run. Match its trace ID to your plan and
-compare its token counts and cost with your saved trial.
-
-## Run the local J2 acceptance test
-
-For local database checks, run the TraceRoot development stack from a separate
-[TraceRoot checkout](https://github.com/traceroot-ai/traceroot). The suite uses its
-Postgres and ClickHouse containers. Set `HBR_E2E_SEED` to the absolute path of the
-shared e2e seed script and keep the same `HBR_E2E_WORK`. Run pytest from this
-repository's root.
-
-```bash
-python -m pytest -m e2e -rs tests/e2e/test_acceptance.py::test_R9_real_codex_job
-```
-
-`1 passed` confirms that trace cost, result cost, and input, output and cached token counts
-matched the saved job. `J2 not generated` means it skipped because
-`$HBR_E2E_WORK/fixtures/J2/jobs/J2` was missing.
+Check for `sync.complete: true` and `verify.exit_code: 0` in the import output.
+In **Evaluations**, open the imported trace and compare its token counts and
+cost with the saved trial.
