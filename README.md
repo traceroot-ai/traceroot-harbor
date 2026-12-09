@@ -72,8 +72,13 @@ recorded usage, because TraceRoot derives a result's cost from its trace.
 ## Limits
 
 * A case's input is the task's `instruction.md`, read from the task path recorded in `lock.json`. Only a plain file in a directory that is not a symlink is read; otherwise the input is the task name.
-* Trace ingest is not idempotent on the server. The importer reads a trace back before sending it,
-  waits for one it already sent to become readable, and never resends after an ambiguous failure.
+* If Harbor's completed-trial count differs from the number of readable results, `import`
+  and `verify` exit with code `2` before contacting TraceRoot. Re-copy or repair the saved job.
+  `plan` shows the count mismatch as a warning.
+* Trace ingest is not idempotent on the server. Keep the same state directory when resuming.
+  If a previously sent trace is still pending when `--wait` expires, `import` exits with code
+  `1` and reports the missing trace IDs in JSON. Rerun with the same state to check readback
+  again. An upload that may have been accepted stays pending without being sent again.
   If the same trace is accepted twice anyway (for example the state file was lost while ingest was
   still pending), the raw span table holds duplicate rows until ClickHouse merges them. Everything
   TraceRoot shows is unaffected (trace readback, result cost, run summary and `verify` still

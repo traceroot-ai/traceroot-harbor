@@ -17,11 +17,19 @@ NOT_ACCEPTED_STATUS = {429}
 
 
 class ApiError(Exception):
-    def __init__(self, status: int, detail: str, body: dict[str, Any] | None = None) -> None:
+    def __init__(
+        self,
+        status: int,
+        detail: str,
+        body: dict[str, Any] | None = None,
+        *,
+        request_not_sent: bool = False,
+    ) -> None:
         super().__init__(f"HTTP {status}: {detail}")
         self.status = status
         self.detail = detail
         self.body = body or {}
+        self.request_not_sent = request_not_sent
 
     @property
     def is_auth_failure(self) -> bool:
@@ -102,7 +110,13 @@ class Client:
                 )
             except httpx.TransportError as exc:
                 if not idempotent:  # the server may have accepted it: do not resend blindly
-                    raise ApiError(0, f"transport error: {type(exc).__name__}") from exc
+                    raise ApiError(
+                        0,
+                        f"transport error: {type(exc).__name__}",
+                        request_not_sent=isinstance(
+                            exc, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout)
+                        ),
+                    ) from exc
                 last = exc
             else:
                 retry_on = RETRY_STATUS if idempotent else NOT_ACCEPTED_STATUS

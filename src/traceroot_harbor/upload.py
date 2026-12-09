@@ -159,8 +159,7 @@ def wait_for_traces(
     pending = dict(built)
     while pending:
         for tid, b in list(pending.items()):
-            trace = client.get_trace(tid)
-            if trace is not None and trace_summary(trace)["span_count"] >= b.span_count:
+            if _already_visible(client, b):
                 del pending[tid]
         if not pending or time.monotonic() >= deadline:
             break
@@ -173,21 +172,6 @@ def _already_visible(client: Client, built: BuiltTrace) -> bool:
     repeat post would add duplicate rows to the raw span table until a background merge runs."""
     trace = client.get_trace(built.trace_id)
     return trace is not None and trace_summary(trace)["span_count"] >= built.span_count
-
-
-def _wait_visible(
-    client: Client,
-    built: BuiltTrace,
-    deadline: float,
-    sleep: Callable[[float], None] = time.sleep,
-) -> bool:
-    """Poll until the trace is readable or the deadline passes."""
-    while True:
-        if _already_visible(client, built):
-            return True
-        if time.monotonic() >= deadline:
-            return False
-        sleep(1.0)
 
 
 def import_job(
@@ -254,38 +238,38 @@ def import_job(
             continue
         built: dict[str, BuiltTrace] = {}
         if not no_traces:
-            deadline = time.monotonic() + wait_seconds
             for tp in part.trials:
                 b = build_trace(tp.trial)
+                built[b.trace_id] = b
                 pr.warnings += [f"{tp.trial.name}: {w}" for w in b.warnings]
                 pr.cost_cases[b.cost_case] = pr.cost_cases.get(b.cost_case, 0) + 1
                 trial_state = st["trials"][tp.trial.uuid]
-                # Readback decides, never the state file. A trace accepted earlier but not yet
-                # readable is given time to appear before it is sent again.
-                seen = _already_visible(client, b) or (
-                    bool(trial_state.get("trace_posted")) and _wait_visible(client, b, deadline)
-                )
-                if not seen:
-                    # Marked before sending: if the reply is lost the server may still have
-                    # accepted it, and the next run must wait for it instead of sending again.
-                    trial_state["trace_posted"] = True
-                    state.save()
-                    try:
-                        client.post_traces(b.request.SerializeToString())
-                    except ApiError as exc:
-                        if 400 <= exc.status < 500:  # refused outright: nothing was accepted
-                            trial_state.pop("trace_posted", None)
-                            state.save()
+                if trial_state.get("trace_posted") or _already_visible(client, b):
+                    continue
+                payload = b.request.SerializeToString()
+                # Persist before sending. Resume can poll for this trace even if the reply is lost.
+                trial_state["trace_posted"] = True
+                state.save()
+                try:
+                    client.post_traces(payload)
+                except ApiError as exc:
+                    # Timeout responses, including proxy disconnects, do not prove rejection.
+                    rejected = 400 <= exc.status < 500 and exc.status not in (408, 499)
+                    if exc.request_not_sent or rejected:
+                        trial_state.pop("trace_posted", None)
+                        state.save()
                         raise
-                built[b.trace_id] = b
-            state.save()
+                    pr.warnings.append(f"{b.trace_id}: trace upload outcome unknown ({exc})")
         pr.stage_reached = "traces"
         if stop_after == "traces":
             report.stopped_after = "traces"
             continue
         pr.missing_traces = wait_for_traces(client, built, wait_seconds) if built else []
         if pr.missing_traces:
-            log(f"{len(pr.missing_traces)} trace(s) not visible yet; run left running")
+            log(
+                f"{len(pr.missing_traces)} trace upload(s) still pending confirmation. "
+                "The run remains open. Rerun import with the same state to check again."
+            )
             continue
         valid = sum(1 for t in part.trials if t.state == "valid")
         errored = sum(1 for t in part.trials if t.status == "errored")
