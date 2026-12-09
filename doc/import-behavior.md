@@ -30,20 +30,26 @@ counts remain available in the result's candidate output but the trace has no to
 
 - **Task inputs.** The importer reads `instruction.md` from the task path in `lock.json`.
   If the file cannot be read or the file or task directory is a symlink, it uses the task name.
-- **Incomplete jobs.** If Harbor's completed-trial count differs from the number of readable
+- **Unfinished jobs.** When Harbor explicitly reports that the job is unfinished,
+  `import` and `verify` reject it before contacting TraceRoot.
+- **Incomplete saved jobs.** If Harbor's completed-trial count differs from the number of readable
   results, `import` and `verify` exit with code `2` before contacting TraceRoot. Re-copy or repair
   the saved job. `plan` shows the count mismatch as a warning.
-- **Resuming.** Keep the same state directory. If a previously sent trace is still pending when
-  `--wait` expires, `import` exits with code `1` and reports the missing trace IDs in JSON. Rerun
-  with the same state to check readback again. An upload that may have been accepted stays pending
-  without being sent again. If the destination operator confirms that a specific trace was never
+- **Resuming.** Keep the same state directory. Only one import can run at a time for a
+  given job, TraceRoot URL, project key, and state directory. If a previously sent trace is
+  still pending when `--wait` expires, `import` exits with code `1` and reports the missing
+  trace IDs in JSON. Rerun with the same state to check readback again. An upload that may have
+  been accepted stays pending without being sent again. If the destination operator confirms that a specific trace was never
   accepted, rerun with the same state and `--retry-unconfirmed-trace TRACE_ID` to retry only that
   pending upload. The CLI checks visibility again before sending it. Losing the state while a
   trace is pending can cause duplicate raw span rows until ClickHouse merges them.
+  Use a fresh project to validate a job whose trace was already imported by an older CLI.
 - **Retries.** Saved jobs contain only the final attempt of each trial. When the costs and
   completed-trial count are available and the count matches the readable trials, run metadata
   reports discarded spend as `job_retired_attempt_spend`. This total is shared across the job's
   runs. Do not add it across runs. Per-run `retired_attempt_spend` is unset for a multi-run job.
+- **Trace size.** A single trial trace must fit the default 16 MiB request limit.
+  For a larger trace, use `--no-traces` to import results alone.
 - **Dataset size.** A version accepts at most 1,000 changes. The importer checks every partition's
   case count before writing. Deletions of stale cases also count and are checked at publication.
   The latest version reflects the last job imported into that dataset.

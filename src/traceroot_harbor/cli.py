@@ -13,7 +13,7 @@ from typing import Any, NoReturn
 from .client import ApiError, Client
 from .jobdir import JobReadError, read_job
 from .plan import build_plan
-from .state import State, default_state_dir
+from .state import State, StateBusyError, default_state_dir
 from .upload import STAGES, ImportLimitError, import_job
 from .verify import VerifyReport, verify_job
 
@@ -106,6 +106,9 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "import" and args.dry_run:
         print(plan.to_json())
         return OK
+    if job.unfinished:
+        print("error: Harbor job is still running. Wait for it to finish.", file=sys.stderr)
+        return DATA_MISMATCH
     if mismatch := job.trial_count_mismatch:
         print(
             f"error: {mismatch} Check or re-copy the saved Harbor job before retrying.",
@@ -121,21 +124,6 @@ def main(argv: list[str] | None = None) -> int:
     )
     try:
         if args.cmd == "import":
-            retry_trace = args.retry_unconfirmed_trace
-            if retry_trace:
-                if args.no_traces or args.stop_after in STAGES[:3]:
-                    return _usage("--retry-unconfirmed-trace requires trace upload")
-                trial_state: dict[str, Any] = next(
-                    (
-                        state.partition(part.key).get("trials", {}).get(trial.trial.uuid, {})
-                        for part in plan.partitions
-                        for trial in part.trials
-                        if trial.trace_id == retry_trace
-                    ),
-                    {},
-                )
-                if not trial_state.get("trace_posted"):
-                    return _usage(f"Trace {retry_trace} is not pending in this job's import state")
             report = import_job(
                 job,
                 plan,
@@ -144,7 +132,7 @@ def main(argv: list[str] | None = None) -> int:
                 stop_after=args.stop_after,
                 no_traces=args.no_traces,
                 wait_seconds=args.wait,
-                retry_unconfirmed_trace=retry_trace,
+                retry_unconfirmed_trace=args.retry_unconfirmed_trace,
                 log=lambda m: print(m, file=sys.stderr),
             )
             out = {
@@ -176,6 +164,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         _print_verify(vr, args.json)
         return vr.exit_code
+    except StateBusyError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return SYNC_INCOMPLETE
     except ImportLimitError as exc:
         return _usage(str(exc))
     except ApiError as exc:

@@ -19,6 +19,7 @@ WORK = Path(os.environ.get("HBR_E2E_WORK", str(Path.home() / ".cache" / "tracero
 HARBOR = os.environ.get("HBR_HARBOR_BIN", "harbor")
 # The local-stack seed script (creates an isolated project and API key per prefix).
 SEED = Path(os.environ.get("HBR_E2E_SEED", "seed.py"))
+SEED_HOME = Path(os.environ.get("TRACEROOT_SEED_HOME", Path.home() / ".traceroot-seed"))
 HERE = Path(__file__).parent
 BIT_UNIT = 3e-6
 
@@ -145,7 +146,7 @@ def new_project(label: str) -> Project:
     if p.returncode != 0:
         raise RuntimeError(f"seed setup failed: {p.stderr[-500:]}")
     env: dict[str, str] = {}
-    for line in (Path.home() / ".traceroot-seed" / prefix / "env").read_text().splitlines():
+    for line in (SEED_HOME / prefix / "env").read_text().splitlines():
         if line.startswith("export "):
             k, _, v = line[7:].partition("=")
             env[k] = v

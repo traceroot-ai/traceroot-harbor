@@ -95,14 +95,26 @@ class JobPlan:
         return json.dumps(describe(self), sort_keys=True, indent=2)
 
 
-def _split_source(source: str | None, task_lock: dict[str, Any] | None) -> tuple[str, str]:
-    name = source or "adhoc"
-    version = None
-    if "@" in name:
-        name, version = name.split("@", 1)
-    if version is None and task_lock:
-        version = task_lock.get("version")
-    return name or "adhoc", version or "unversioned"
+def _dataset_versions(config: dict[str, Any]) -> dict[str, str]:
+    """Resolve recorded revisions by source. The source alone cannot distinguish two revisions."""
+    datasets = config.get("datasets")
+    if not isinstance(datasets, list):
+        return {}
+    versions: dict[str, set[str]] = {}
+    for dataset in datasets:
+        if isinstance(dataset, dict):
+            source = dataset.get("name")
+            revision = dataset.get("ref") or dataset.get("version")
+            if isinstance(source, str) and isinstance(revision, str) and revision:
+                versions.setdefault(source, set()).add(revision)
+    return {
+        name: next(iter(revisions)) for name, revisions in versions.items() if len(revisions) == 1
+    }
+
+
+def _split_source(source: str | None, versions: dict[str, str]) -> tuple[str, str]:
+    name, _, version = (source or "adhoc").partition("@")
+    return name or "adhoc", version or versions.get(name) or "unversioned"
 
 
 def task_key(trial: Trial) -> tuple[str, str]:
@@ -153,12 +165,15 @@ def build_plan(job: Job) -> JobPlan:
         The plan, one partition per (dataset and version, agent, agent version, model, agent config).
     """
     warnings = list(job.warnings)
+    if job.unfinished:
+        warnings.append("Harbor job is still running. Wait for it to finish before importing.")
     for t in job.trials:
         warnings += [f"{t.name}: {w}" for w in t.warnings]
     # One run per (dataset, resolved version, agent, agent version, model, agent config).
     groups: dict[tuple[str, str, str, str, str, str], list[Trial]] = {}
+    dataset_versions = _dataset_versions(job.config)
     for t in job.trials:
-        ds_name, ds_ver = _split_source(t.source, t.task_lock)
+        ds_name, ds_ver = _split_source(t.source, dataset_versions)
         cfg_digest = digest("config", redact(t.agent_config))
         gkey = (ds_name, ds_ver, t.agent_name, t.agent_version or "", t.model or "", cfg_digest)
         groups.setdefault(gkey, []).append(t)
@@ -209,6 +224,8 @@ def build_plan(job: Job) -> JobPlan:
                     "source": ds_name,
                 },
             }
+            if version := (group[0].task_lock or {}).get("version"):
+                cases[case_id]["metadata"]["task_version"] = version
             ordered = sorted(
                 group, key=lambda x: (x.started_at.isoformat() if x.started_at else "", x.uuid)
             )
@@ -234,12 +251,7 @@ def build_plan(job: Job) -> JobPlan:
         if len(set(keys)) != len(keys):
             raise ValueError("result key collision inside a partition; increase suffix length")
         tplans.sort(key=lambda p: (p.case_id, p.result_key))
-        version_key = (
-            "hbrv_"
-            + digest(
-                "version", dataset_id, sorted([k, task_key(by_task[k][0])[1]] for k in by_task)
-            )[:60]
-        )
+        version_key = "hbrv_" + digest("version", dataset_id, cases)[:60]
         costs = [p.trial.cost_usd for p in tplans if p.trial.cost_usd is not None]
         valid = [p for p in tplans if p.state == "valid"]
         expected = {
