@@ -48,4 +48,4 @@ Open **Evaluations** in the destination project to see the imported run.
 
 - [CLI options and exit codes](doc/cli-reference.md)
 - [Import behavior, limits, and recovery](doc/import-behavior.md)
-- [Acceptance tests and Codex J2 reproduction](doc/acceptance-tests.md)
+- [Import your first Harbor job](doc/import-your-first-harbor-job.md)
