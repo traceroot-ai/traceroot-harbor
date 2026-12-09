@@ -198,6 +198,6 @@ repository's root.
 python -m pytest -m e2e -rs tests/e2e/test_acceptance.py::test_R9_real_codex_job
 ```
 
-`1 passed` confirms R9 checked the trace cost, result cost and cached-token usage in the
-local databases. `J2 not generated` means it skipped because `$HBR_E2E_WORK/fixtures/J2/jobs/J2`
-was missing.
+`1 passed` confirms that trace cost, result cost, and input, output and cached token counts
+matched the saved job. `J2 not generated` means it skipped because
+`$HBR_E2E_WORK/fixtures/J2/jobs/J2` was missing.

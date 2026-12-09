@@ -185,8 +185,11 @@ def combined_plus(fx3: F.Fixture, fx3b: F.Fixture) -> tuple[Path, dict[str, Any]
                 raw["config"]["agent"] = ref
                 f.write_text(json.dumps(raw))
         res = json.loads((dest / "result.json").read_text())
-        add = json.loads((fx3b.job_dir / "result.json").read_text())["stats"]
+        extra = json.loads((fx3b.job_dir / "result.json").read_text())
+        add = extra["stats"]
         res["stats"]["cost_usd"] = (res["stats"].get("cost_usd") or 0) + (add.get("cost_usd") or 0)
+        res["stats"]["n_completed_trials"] += add["n_completed_trials"]
+        res["n_total_trials"] += extra["n_total_trials"]
         (dest / "result.json").write_text(json.dumps(res))
     return dest, {**fx3.manifest, **fx3b.manifest}
 
@@ -712,18 +715,33 @@ def test_R9_real_codex_job(ev: dict) -> None:
     wait_costs(p, 1)
     rows = H.db_results(p)
     row = rows[0]
-    ch = H.chq(
-        "select sum(cost), sum(input_tokens), sum(output_tokens), count(), toString(sumMap(usage_details)) "
+    trace_cost, input_tokens, output_tokens, span_count, cached_tokens = H.chq(
+        "select sum(cost), sum(input_tokens), sum(output_tokens), count(), "
+        "sum(usage_details['cache_read_tokens']) "
         f"from spans FINAL where project_id='{p.project_id}' and trace_id='{row['trace_id']}'"
     ).split("\t")
     case = first_json(r.stdout)["evaluation"]
-    ev.update(rc=r.returncode, harbor_cost=trial.cost_usd, harbor_tokens=[trial.n_input_tokens, trial.n_cache_tokens, trial.n_output_tokens],
-              trace_cost=float(ch[0]), ch_in=ch[1], ch_out=ch[2], spans=ch[3], usage_details=ch[4], result_cost=row["cost"], cases=case)  # fmt: skip
+    ev.update(
+        rc=r.returncode,
+        harbor_cost=trial.cost_usd,
+        harbor_tokens=[trial.n_input_tokens, trial.n_cache_tokens, trial.n_output_tokens],
+        trace_cost=float(trace_cost),
+        ch_in=int(input_tokens),
+        ch_out=int(output_tokens),
+        ch_cache=int(cached_tokens),
+        spans=int(span_count),
+        result_cost=row["cost"],
+        cases=case,
+    )
     assert r.returncode == 0, r.stdout[-800:]
     # ClickHouse stores cost as Decimal(18,9): equality holds to one unit of the 9th decimal
-    assert abs(float(ch[0]) - trial.cost_usd) <= 1.1e-9, "trace total equals Harbor's trial cost"
+    assert abs(float(trace_cost) - trial.cost_usd) <= 1.1e-9, (
+        "trace total equals Harbor's trial cost"
+    )
     assert abs(row["cost"] - trial.cost_usd) <= 1.1e-9
-    assert "cache" in ch[4].lower(), "cached tokens are carried"
+    assert int(input_tokens) == trial.n_input_tokens, "input tokens match the Harbor trial"
+    assert int(output_tokens) == trial.n_output_tokens, "output tokens match the Harbor trial"
+    assert int(cached_tokens) == trial.n_cache_tokens, "cached tokens match the Harbor trial"
 
 
 def test_R3_mutant_M4_skipped_result(ev: dict) -> None:
