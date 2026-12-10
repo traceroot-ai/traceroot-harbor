@@ -2,17 +2,21 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
+import shlex
 from concurrent.futures import ThreadPoolExecutor
 from threading import Event
+from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
 
-from traceroot_harbor import cli, upload
+from traceroot_harbor import cli, importer, upload
 from traceroot_harbor.client import ApiError
 from traceroot_harbor.jobdir import read_job
 from traceroot_harbor.plan import build_plan
+from traceroot_harbor.plugin import TraceRootPlugin
 from traceroot_harbor.spans import build_trace
 from traceroot_harbor.state import State, StateBusyError
 from traceroot_harbor.upload import MAX_VERSION_CHANGES, ImportLimitError, import_job
@@ -150,8 +154,82 @@ def _job(tmp_path):
 
 
 def _run_cli(monkeypatch, tmp_path, api, *args):
-    monkeypatch.setattr(cli, "_client", lambda: api)
+    monkeypatch.setattr(importer, "connect", lambda: api)
     return cli.main([*args, "--state-dir", str(tmp_path / "st")])
+
+
+def _finish_plugin_job(job, api):
+    async def run_hooks():
+        plugin = TraceRootPlugin()
+        await plugin.on_job_start(SimpleNamespace(job_dir=job))
+        if api is not None:
+            assert api.runs == {}
+        await plugin.on_job_end(object())
+
+    asyncio.run(run_hooks())
+
+
+def test_plugin_imports_finished_job_and_cli_reuses_it(monkeypatch, tmp_path, capsys):
+    job = _job(tmp_path / "custom jobs directory")
+    api = FakeApi()
+    api.get_trace = lambda tid: {"spans": [{"span_id": "0"}]} if api.posted else None
+    monkeypatch.setattr(importer, "connect", lambda: api)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+
+    _finish_plugin_job(job, api)
+
+    assert "TraceRoot import complete. Run IDs: r1" in capsys.readouterr().err
+    assert len(api.results) == api.posted == 1
+    assert cli.main(["import", str(job), "--json", "--wait", "0"]) == 0
+    saved = json.loads(capsys.readouterr().out)
+    assert [run["run_id"] for run in saved["evaluation"].values()] == ["r1"]
+    assert len(api.results) == api.posted == 1
+
+
+def test_plugin_pending_trace_can_be_confirmed_by_cli(monkeypatch, tmp_path, caplog):
+    job = _job(tmp_path)
+    api = FakeApi(visible=False)
+    monkeypatch.setattr(importer, "connect", lambda: api)
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    wait_for_traces = upload.wait_for_traces
+    monkeypatch.setattr(
+        upload, "wait_for_traces", lambda client, traces, wait: wait_for_traces(client, traces, 0)
+    )
+
+    _finish_plugin_job(job, api)
+
+    assert api.posted == 1
+    assert "still waiting for confirmation" in caplog.text
+    assert shlex.join(["traceroot-harbor", "import", str(job)]) in caplog.text
+    api.visible = True
+    assert cli.main(["import", str(job), "--wait", "0"]) == 0
+    assert api.posted == 1
+
+
+def test_plugin_rejects_unfinished_job_before_connecting(monkeypatch, tmp_path, caplog):
+    job = _job(tmp_path)
+    path = job / "result.json"
+    data = json.loads(path.read_text())
+    data["finished_at"] = None
+    path.write_text(json.dumps(data))
+    connect = Mock()
+    monkeypatch.setattr(importer, "connect", connect)
+
+    _finish_plugin_job(job, None)
+
+    connect.assert_not_called()
+    assert "Harbor job is still running" in caplog.text
+
+
+def test_plugin_reports_missing_destination_without_exiting(monkeypatch, tmp_path, caplog):
+    monkeypatch.delenv("TRACEROOT_HOST_URL", raising=False)
+    monkeypatch.delenv("TRACEROOT_API_KEY", raising=False)
+    job = _job(tmp_path / "custom jobs directory")
+
+    _finish_plugin_job(job, None)
+
+    assert "TraceRoot import failed: set TRACEROOT_HOST_URL and TRACEROOT_API_KEY" in caplog.text
+    assert shlex.join(["traceroot-harbor", "import", str(job)]) in caplog.text
 
 
 def test_auth_failure_is_a_usage_error_not_a_retryable_sync_failure(monkeypatch, tmp_path, capsys):
@@ -179,7 +257,7 @@ def test_completed_trial_count_mismatch_fails_before_api_access(
     job = write_job(tmp_path, [{"task": "first"}, {"task": "second"}])
     (job / "second__1" / "result.json").unlink()
     connect = Mock(side_effect=AssertionError("partial job must not reach the API"))
-    monkeypatch.setattr(cli, "_client", connect)
+    monkeypatch.setattr(importer, "connect", connect)
 
     rc = cli.main([command, str(job)])
 

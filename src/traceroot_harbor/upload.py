@@ -16,6 +16,7 @@ from .spans import BuiltTrace, build_trace
 from .state import State
 
 STAGES = ("dataset", "run", "results", "traces")
+DEFAULT_IMPORT_WAIT_SECONDS = 120.0
 
 
 @dataclass
@@ -207,7 +208,7 @@ def import_job(
     *,
     stop_after: str | None = None,
     no_traces: bool = False,
-    wait_seconds: float = 120.0,
+    wait_seconds: float = DEFAULT_IMPORT_WAIT_SECONDS,
     retry_unconfirmed_trace: str | None = None,
     log: Callable[[str], None] = lambda _m: None,
 ) -> ImportReport:

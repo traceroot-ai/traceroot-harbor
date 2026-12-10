@@ -5,29 +5,19 @@ from __future__ import annotations
 import argparse
 import json
 import math
-import os
 import sys
 from pathlib import Path
 from typing import Any, NoReturn
 
-from .client import ApiError, Client
+from .client import ApiError
+from .importer import ConfigurationError, JobNotReadyError, import_and_verify, job_connection
 from .jobdir import JobReadError, read_job
 from .plan import build_plan
-from .state import State, StateBusyError, default_state_dir
-from .upload import STAGES, ImportLimitError, import_job
+from .state import StateBusyError
+from .upload import DEFAULT_IMPORT_WAIT_SECONDS, STAGES, ImportLimitError
 from .verify import VerifyReport, verify_job
 
 OK, SYNC_INCOMPLETE, DATA_MISMATCH, USAGE = 0, 1, 2, 3
-
-
-def _client() -> Client:
-    host, key = os.environ.get("TRACEROOT_HOST_URL"), os.environ.get("TRACEROOT_API_KEY")
-    if not host or not key:
-        raise SystemExit(_usage("set TRACEROOT_HOST_URL and TRACEROOT_API_KEY"))
-    try:
-        return Client(host, key)
-    except ValueError as exc:
-        raise SystemExit(_usage(str(exc))) from exc
 
 
 class _Parser(argparse.ArgumentParser):
@@ -69,7 +59,10 @@ def _parser() -> argparse.ArgumentParser:
         help="retry one pending trace after confirming TraceRoot did not accept it",
     )
     im.add_argument(
-        "--wait", type=_seconds, default=120.0, help="seconds to wait for traces to be readable"
+        "--wait",
+        type=_seconds,
+        default=DEFAULT_IMPORT_WAIT_SECONDS,
+        help="seconds to wait for traces to be readable",
     )
     im.add_argument("--json", action="store_true")
     vf = sub.add_parser("verify", help="read-only reconciliation against Harbor's own numbers")
@@ -106,29 +99,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "import" and args.dry_run:
         print(plan.to_json())
         return OK
-    if job.unfinished:
-        print("error: Harbor job is still running. Wait for it to finish.", file=sys.stderr)
-        return DATA_MISMATCH
-    if mismatch := job.trial_count_mismatch:
-        print(
-            f"error: {mismatch} Check or re-copy the saved Harbor job before retrying.",
-            file=sys.stderr,
-        )
-        return DATA_MISMATCH
-    client = _client()
-    state = State(
-        Path(args.state_dir) if args.state_dir else default_state_dir(),
-        client.host,
-        client.fingerprint,
-        job.id,
-    )
+    state_dir = Path(args.state_dir) if args.state_dir else None
     try:
         if args.cmd == "import":
-            report = import_job(
+            report, vr = import_and_verify(
                 job,
                 plan,
-                client,
-                state,
+                state_dir=state_dir,
                 stop_after=args.stop_after,
                 no_traces=args.no_traces,
                 wait_seconds=args.wait,
@@ -151,30 +128,26 @@ def main(argv: list[str] | None = None) -> int:
                 },
                 "warnings": [w for p in report.partitions for w in p.warnings],
             }
-            if not report.sync_ok:
-                _print_import(out, None, args.json)
-                return SYNC_INCOMPLETE
+            _print_import(out, vr, args.json)
+            return vr.exit_code if vr is not None else SYNC_INCOMPLETE
+        with job_connection(job, state_dir) as (client, state):
             vr = verify_job(
                 job, plan, client, state, wait_seconds=args.wait, check_traces=not args.no_traces
             )
-            _print_import(out, vr, args.json)
-            return vr.exit_code
-        vr = verify_job(
-            job, plan, client, state, wait_seconds=args.wait, check_traces=not args.no_traces
-        )
         _print_verify(vr, args.json)
         return vr.exit_code
+    except JobNotReadyError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return DATA_MISMATCH
     except StateBusyError as exc:
         print(f"error: {exc}", file=sys.stderr)
         return SYNC_INCOMPLETE
-    except ImportLimitError as exc:
+    except (ConfigurationError, ImportLimitError) as exc:
         return _usage(str(exc))
     except ApiError as exc:
         print(f"error: {exc}", file=sys.stderr)
         # A bad or under-scoped key is configuration; everything else can be resumed.
         return USAGE if exc.is_auth_failure else SYNC_INCOMPLETE
-    finally:
-        client.close()
 
 
 def _verify_dict(vr: VerifyReport) -> dict[str, Any]:
