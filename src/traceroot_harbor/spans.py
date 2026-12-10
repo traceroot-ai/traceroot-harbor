@@ -518,6 +518,23 @@ def build_trace(trial: Trial) -> BuiltTrace:
         root.end_time_unix_nano = max(end_ns, start_ns)
     _set(root, "harbor.trial_uuid", trial.uuid)
     _set(root, "harbor.task_name", trial.task_name)
+    root_meta: dict[str, Any] = {
+        "trial_uuid": trial.uuid,
+        "task_name": trial.task_name,
+    }
+    if trial.environment_type:
+        _set(root, "harbor.environment.type", trial.environment_type)
+        root_meta["environment_type"] = trial.environment_type
+    if trial.mcp_servers:
+        _set(root, "harbor.mcp_servers", ", ".join(trial.mcp_servers))
+        root_meta["mcp_servers"] = list(trial.mcp_servers)
+    for link_key, link_val in sorted(trial.external_links.items()):
+        attr_key = link_key if "." in link_key else f"harbor.link.{link_key}"
+        _set(root, attr_key, link_val)
+        root_meta[link_key] = link_val
+    if trial.rewards:
+        root_meta["rewards"] = trial.rewards
+    _set(root, "traceroot.span.metadata", json.dumps(root_meta, ensure_ascii=False))
     _append_lifecycle_spans(rs, root, trial)
     if trial.exceptions:
         root.status.code = Status.STATUS_CODE_ERROR
