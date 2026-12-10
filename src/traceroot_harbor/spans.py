@@ -8,10 +8,12 @@ not an aggregate, so converter output must be normalized before it is sent.
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
 from harbor_atif2otel.convert import convert_trajectory
+from harbor_atif2otel.ids import sha256_span_id, sha256_trace_id, trajectory_span_seed
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
 from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span, Status
@@ -24,10 +26,14 @@ TOK_PROMPT = "llm.token_count.prompt"
 TOK_COMPLETION = "llm.token_count.completion"
 TOK_TOTAL = "llm.token_count.total"
 TOK_CACHE = "llm.token_count.prompt_details.cache_read"
+TOK_CACHE_WRITE = "llm.token_count.prompt_details.cache_write"
+TOK_CACHE_WRITE_1H = "llm.token_count.prompt_details.cache_write_1h"
+TOK_REASONING = "llm.token_count.completion_details.reasoning"
 KIND = "openinference.span.kind"
 OP = "gen_ai.operation.name"
-TOKEN_KEYS = (TOK_PROMPT, TOK_COMPLETION, TOK_TOTAL, TOK_CACHE)
+TOKEN_KEYS = (TOK_PROMPT, TOK_COMPLETION, TOK_TOTAL, TOK_CACHE, TOK_CACHE_WRITE)
 COST_TOLERANCE = 1e-7
+_MAX_ATTR_CHARS = 10240
 
 
 @dataclass
@@ -79,6 +85,131 @@ def _ns(trial: Trial, which: str) -> int:
     return int(t.timestamp() * 1_000_000_000) if t else 0
 
 
+def _as_dict(value: Any) -> dict[str, Any]:
+    return value if isinstance(value, dict) else {}
+
+
+def _pos_int(value: Any) -> int | None:
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    n = int(value)
+    return n if n >= 0 else None
+
+
+def _build_obs_map(steps: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    obs_map: dict[str, dict[str, Any]] = {}
+    for step in steps:
+        obs = step.get("observation")
+        if not isinstance(obs, dict):
+            continue
+        for res in obs.get("results") or []:
+            if isinstance(res, dict) and isinstance(res.get("source_call_id"), str):
+                obs_map[res["source_call_id"]] = res
+    return obs_map
+
+
+def _is_tool_error(obs: dict[str, Any], output_text: str) -> str | None:
+    extra = _as_dict(obs.get("extra"))
+    if obs.get("is_error") is True or extra.get("is_error") is True:
+        first = (output_text.strip().splitlines() or ["tool error"])[0]
+        return first[:300]
+    low = output_text.lower()
+    if "[error] tool reported failure" in low:
+        first = (output_text.strip().splitlines() or ["tool reported failure"])[0]
+        return first[:300]
+    stripped = output_text.lstrip()
+    if stripped.startswith(
+        (
+            "Error executing tool",
+            "Error:",
+            "ECONNRESET",
+            "ETIMEDOUT",
+            "ECONNREFUSED",
+            "Traceback (most recent call last)",
+        )
+    ):
+        return stripped.splitlines()[0][:300]
+    return None
+
+
+def _summarize_tool_calls(tool_calls: list[dict[str, Any]]) -> str:
+    items = [
+        {"tool": tc.get("function_name", "unknown_tool"), "arguments": tc.get("arguments", {})}
+        for tc in tool_calls
+        if isinstance(tc, dict)
+    ]
+    return json.dumps(items, ensure_ascii=False)[:_MAX_ATTR_CHARS]
+
+
+def _enrich_trajectory_spans(
+    rs: ResourceSpans, trajectory: dict[str, Any], trace_seed: str
+) -> None:
+    """Enrich converted ATIF spans with tool-call LLM outputs, cache_write/reasoning tokens,
+    stop_reason, LLM->TOOL nesting, and TOOL error status."""
+    steps_raw = trajectory.get("steps")
+    if not isinstance(steps_raw, list):
+        return
+    steps = [s for s in steps_raw if isinstance(s, dict)]
+    active_steps = [s for s in steps if not s.get("is_copied_context")] or steps
+    obs_map = _build_obs_map(active_steps)
+
+    trace_id_str = sha256_trace_id(trace_seed).hex()
+    span_seed_base = trajectory_span_seed(trajectory, trace_id_str)
+    by_id: dict[bytes, Span] = {s.span_id: s for ss in rs.scope_spans for s in ss.spans}
+
+    for step_idx, step in enumerate(active_steps):
+        if step.get("source") != "agent":
+            continue
+        tool_calls = [tc for tc in (step.get("tool_calls") or []) if isinstance(tc, dict)]
+        llm_span = by_id.get(sha256_span_id(f"{span_seed_base}:llm:{step_idx}"))
+        if llm_span is not None:
+            # 1. Populate output.value when an LLM step emits only tool calls (no assistant text).
+            cur_out = _get(llm_span, "output.value")
+            if (cur_out is None or cur_out == "") and tool_calls:
+                _set(llm_span, "output.value", _summarize_tool_calls(tool_calls))
+
+            # 2. Extract cache_write / cache_write_1h / reasoning tokens and stop_reason.
+            metrics = _as_dict(step.get("metrics"))
+            m_extra = _as_dict(metrics.get("extra"))
+            cache_write = _pos_int(m_extra.get("cache_creation_input_tokens"))
+            if cache_write is not None:
+                _set(llm_span, TOK_CACHE_WRITE, cache_write)
+            cache_creation = _as_dict(m_extra.get("cache_creation"))
+            cache_write_1h = _pos_int(cache_creation.get("ephemeral_1h_input_tokens"))
+            if cache_write_1h:
+                _set(llm_span, TOK_CACHE_WRITE_1H, cache_write_1h)
+            out_details = _as_dict(m_extra.get("output_tokens_details"))
+            reasoning_tok = _pos_int(out_details.get("thinking_tokens")) or _pos_int(
+                out_details.get("reasoning_tokens")
+            )
+            if reasoning_tok:
+                _set(llm_span, TOK_REASONING, reasoning_tok)
+
+            s_extra = _as_dict(step.get("extra"))
+            stop_reason = s_extra.get("stop_reason")
+            if isinstance(stop_reason, str) and stop_reason:
+                _set(llm_span, "llm.stop_reason", stop_reason)
+
+            reasoning_content = step.get("reasoning_content")
+            if isinstance(reasoning_content, str) and reasoning_content.strip():
+                _set(llm_span, "llm.reasoning", reasoning_content[:_MAX_ATTR_CHARS])
+
+        # 3. Nest each step's TOOL spans under its LLM span and mark failed TOOL spans.
+        for tc_idx, tc in enumerate(tool_calls):
+            tool_span = by_id.get(sha256_span_id(f"{span_seed_base}:tool:{step_idx}:{tc_idx}"))
+            if tool_span is None:
+                continue
+            if llm_span is not None:
+                tool_span.parent_span_id = llm_span.span_id
+            call_id = tc.get("tool_call_id")
+            obs = obs_map.get(call_id, {}) if isinstance(call_id, str) else {}
+            out_val = _get(tool_span, "output.value")
+            out_str = out_val if isinstance(out_val, str) else ""
+            if err_msg := _is_tool_error(obs, out_str):
+                tool_span.status.code = Status.STATUS_CODE_ERROR
+                tool_span.status.message = err_msg
+
+
 def _descendants(span_id: bytes, children: dict[bytes, list[Span]]) -> list[Span]:
     out: list[Span] = []
     stack = list(children.get(span_id, []))
@@ -124,9 +255,11 @@ def _convert_trial_steps(trial: Trial) -> ResourceSpans:
     root = _trial_span(trial)
     resource_spans = ResourceSpans()
     for index, name, trajectory in trial.step_trajectories:
+        step_seed = f"{trial.uuid}:step:{index}"
         converted = convert_trajectory(
-            trajectory, trace_seed=f"{trial.uuid}:step:{index}", service_name="harbor"
+            trajectory, trace_seed=step_seed, service_name="harbor"
         )
+        _enrich_trajectory_spans(converted, trajectory, step_seed)
         if not resource_spans.scope_spans:
             resource_spans.resource.CopyFrom(converted.resource)
             resource_spans.scope_spans.add(scope=converted.scope_spans[0].scope, spans=[root])
@@ -159,6 +292,7 @@ def build_trace(trial: Trial) -> BuiltTrace:
         if trial.subagent_trajectories and not traj.get("subagent_trajectories"):
             traj["subagent_trajectories"] = trial.subagent_trajectories
         rs = convert_trajectory(traj, trace_seed=trial.uuid, service_name="harbor")
+        _enrich_trajectory_spans(rs, traj, trial.uuid)
     else:
         rs = _fallback(trial)
         case = "fallback"
