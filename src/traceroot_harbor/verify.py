@@ -248,11 +248,13 @@ def verify_job(
     rep = VerifyReport()
     trial_costs = [t.cost_usd for t in job.trials if t.cost_usd is not None]
     if job.cost_usd is not None and trial_costs:
+        trial_cost_total = sum(trial_costs)
         rep.add(
             "job cost covers every trial cost",
-            job.cost_usd - sum(trial_costs) >= -COST_ABS_TOLERANCE,
+            job.cost_usd - trial_cost_total >= -COST_ABS_TOLERANCE,
             DATA,
-            f"Harbor job cost {job.cost_usd} is below the trials' {sum(trial_costs)}",
+            f"Harbor reported ${job.cost_usd} for the job and "
+            f"${trial_cost_total} across recorded trials.",
         )
     for part in plan.partitions:
         saved = state.partition(part.key)
