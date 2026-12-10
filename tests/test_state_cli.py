@@ -521,12 +521,19 @@ def test_verify_treats_more_results_than_planned_as_a_data_mismatch(tmp_path):
     assert rep.exit_code == 2
 
 
-def test_verify_flags_job_cost_below_the_trial_costs(tmp_path):
+@pytest.mark.parametrize(("job_cost", "expected_ok"), [(0.5, True), (0.2, False)])
+def test_verify_reports_job_and_trial_costs(tmp_path, job_cost, expected_ok):
     job = read_job(
-        write_job(tmp_path, [{"task": "a", "rewards": {"reward": 1}, "cost": 0.5}], job_cost=0.2)
+        write_job(
+            tmp_path, [{"task": "a", "rewards": {"reward": 1}, "cost": 0.5}], job_cost=job_cost
+        )
     )
     rep = verify_job(
         job, build_plan(job), _Run(), State(tmp_path / "s", "h", "f", "j"), wait_seconds=0.0
     )
-    failed = [c for c in rep.checks if not c.ok]
-    assert any("job cost" in c.name and c.kind == DATA for c in failed)
+    check = next(c for c in rep.checks if c.name == "job cost covers every trial cost")
+    assert check.kind == DATA
+    assert check.ok is expected_ok
+    assert (
+        check.detail == f"Harbor reported ${job_cost} for the job and $0.5 across recorded trials."
+    )
