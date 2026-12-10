@@ -52,6 +52,9 @@ class Trial:
     verifier_grade: dict[str, Any] | None = None
     verifier_stdout: str | None = None
     verifier_stderr: str | None = None
+    environment_type: str | None = None
+    mcp_servers: tuple[str, ...] = ()
+    external_links: dict[str, str] = field(default_factory=dict)
 
     @property
     def exception_types(self) -> list[str]:
@@ -279,6 +282,14 @@ def _task_lock_for(
     return None
 
 
+_CREDENTIAL_MARKERS = ("key", "token", "secret", "password", "credential", "authorization", "cookie")
+
+
+def _looks_sensitive_key(key: str) -> bool:
+    low = key.lower()
+    return any(marker in low for marker in _CREDENTIAL_MARKERS)
+
+
 def _read_plain_text(path: Path, max_bytes: int = 16384) -> str | None:
     if path.is_symlink() or not path.is_file():
         return None
@@ -310,6 +321,69 @@ def _read_phases(raw: dict[str, Any]) -> dict[str, tuple[datetime | None, dateti
         if start is not None or end is not None:
             out[phase] = (start, end)
     return out
+
+
+def _read_mcp_server_names(raw: dict[str, Any], task_lock: dict[str, Any] | None) -> tuple[str, ...]:
+    names: list[str] = []
+    seen: set[str] = set()
+    agent_cfg = _obj(_obj(raw.get("config")).get("agent"))
+    for entry in agent_cfg.get("mcp_servers") or []:
+        name = entry.get("name") if isinstance(entry, dict) else None
+        if isinstance(name, str) and name and name not in seen:
+            names.append(name)
+            seen.add(name)
+    # Inspect task.toml [[environment.mcp_servers]] names only (never headers/URLs).
+    lock_path = (task_lock or {}).get("path")
+    if isinstance(lock_path, str) and lock_path:
+        task_dir = Path(lock_path)
+        toml_path = task_dir / "task.toml"
+        try:
+            if (
+                not task_dir.is_symlink()
+                and not toml_path.is_symlink()
+                and toml_path.is_file()
+                and toml_path.resolve() == task_dir.resolve() / toml_path.name
+            ):
+                import tomllib
+
+                parsed = tomllib.loads(toml_path.read_text(encoding="utf-8"))
+                env_tbl = parsed.get("environment")
+                if isinstance(env_tbl, dict):
+                    for srv in env_tbl.get("mcp_servers") or []:
+                        sname = srv.get("name") if isinstance(srv, dict) else None
+                        if isinstance(sname, str) and sname and sname not in seen:
+                            names.append(sname)
+                            seen.add(sname)
+        except (OSError, RuntimeError, ValueError):
+            pass
+    return tuple(names)
+
+
+def _read_external_links(trial_dir: Path, raw: dict[str, Any]) -> dict[str, str]:
+    links: dict[str, str] = {}
+    for rel in (Path("artifacts", "links.json"), Path("verifier", "links.json")):
+        data = _read_plain_json_dict(trial_dir / rel)
+        if data:
+            for k, v in data.items():
+                if (
+                    isinstance(k, str)
+                    and k
+                    and not _looks_sensitive_key(k)
+                    and isinstance(v, str)
+                    and v
+                ):
+                    links[k] = v[:2000]
+    agent_meta = _obj(_obj(raw.get("agent_result")).get("metadata"))
+    for k, v in agent_meta.items():
+        if (
+            isinstance(k, str)
+            and not _looks_sensitive_key(k)
+            and isinstance(v, str)
+            and v
+            and (k.endswith(("_url", "_id")) or k in ("viewer_url", "replay_url", "session_id"))
+        ):
+            links.setdefault(k, v[:2000])
+    return links
 
 
 def _trial_from(
@@ -348,18 +422,22 @@ def _trial_from(
     cost, n_in, n_cache, n_out = _agent_totals(raw)
     trajectory, subs = _read_trajectories(trial_dir / "agent", warnings)
     agent_cfg = _obj(_obj(raw.get("config")).get("agent"))
+    env_cfg = _obj(_obj(raw.get("config")).get("environment"))
+    env_type_raw = env_cfg.get("type")
+    environment_type = env_type_raw if isinstance(env_type_raw, str) and env_type_raw else None
     step_trajectories = _read_step_trajectories(
         trial_dir, raw.get("step_results"), agent_cfg.get("resume_trajectory") is True, warnings
     )
     task_name = str(raw.get("task_name") or "")
     verifier_dir = trial_dir / "verifier"
+    task_lock = _task_lock_for(trial_dir, task_name, job_lock, used)
     return Trial(
         dir=trial_dir,
         raw=raw,
         uuid=uuid,
         name=str(raw.get("trial_name") or trial_dir.name),
         task_name=task_name,
-        task_lock=_task_lock_for(trial_dir, task_name, job_lock, used),
+        task_lock=task_lock,
         task_checksum=str(raw.get("task_checksum") or ""),
         source=raw.get("source"),
         agent_name=str(agent_info.get("name") or "unknown"),
@@ -385,6 +463,9 @@ def _trial_from(
         verifier_grade=_read_plain_json_dict(verifier_dir / "grade.json"),
         verifier_stdout=_read_plain_text(verifier_dir / "test-stdout.txt"),
         verifier_stderr=_read_plain_text(verifier_dir / "test-stderr.txt", max_bytes=8192),
+        environment_type=environment_type,
+        mcp_servers=_read_mcp_server_names(raw, task_lock),
+        external_links=_read_external_links(trial_dir, raw),
     )
 
 

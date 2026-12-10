@@ -162,6 +162,12 @@ def _result_body(part: PartitionPlan, tp: Any, with_trace: bool) -> dict[str, An
         candidate["verifier_stdout"] = t.verifier_stdout[:4000]
     if t.verifier_stderr:
         candidate["verifier_stderr"] = t.verifier_stderr[:2000]
+    if t.environment_type:
+        candidate["environment_type"] = t.environment_type
+    if t.mcp_servers:
+        candidate["mcp_servers"] = list(t.mcp_servers)
+    if t.external_links:
+        candidate["external_links"] = t.external_links
     body: dict[str, Any] = {
         "test_case_id": tp.result_key,
         "input": part.cases[tp.case_id]["input"],
