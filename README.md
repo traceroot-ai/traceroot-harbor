@@ -59,6 +59,6 @@ with `traceroot-harbor`.
 | Harbor agent | TraceRoot import |
 | --- | --- |
 | `codex` | **Verified.** Jobs from Harbor evaluations with Codex can be imported into TraceRoot. |
-| `claude-code` | Pending |
+| `claude-code` | **Verified.** Jobs from Harbor evaluations with Claude Code can be imported into TraceRoot. |
 | `pi` | Pending |
 | `opencode` | Pending |
