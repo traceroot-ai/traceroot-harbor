@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -46,6 +47,25 @@ def _error_text(trial: Trial) -> str | None:
     return "; ".join(parts)[:9000]
 
 
+def verifier_explanation(trial: Trial, max_chars: int = 4800) -> str | None:
+    """Summarize verifier output (grade.json / stdout / stderr) for score explanations."""
+    parts: list[str] = []
+    if trial.verifier_grade is not None:
+        failed = trial.verifier_grade.get("failed")
+        if isinstance(failed, list) and failed:
+            parts.append("failed: " + ", ".join(str(x) for x in failed))
+        elif isinstance(failed, list):
+            parts.append("all checks passed")
+        parts.append(json.dumps(trial.verifier_grade, ensure_ascii=False, sort_keys=True))
+    elif trial.verifier_stdout:
+        parts.append(trial.verifier_stdout)
+    if trial.verifier_stderr:
+        parts.append(f"stderr: {trial.verifier_stderr}")
+    if not parts:
+        return None
+    return "\n".join(parts)[:max_chars]
+
+
 def map_trial(trial: Trial, scorer_names: list[str]) -> MappedResult:
     """Map a trial to a TraceRoot result status and score rows.
 
@@ -58,9 +78,15 @@ def map_trial(trial: Trial, scorer_names: list[str]) -> MappedResult:
     """
     state = classify(trial)
     error = _error_text(trial)
+    explanation = verifier_explanation(trial)
     if state == VALID:
         scores = [
-            {"scorer_name": k, "scorer_version": SCORER_VERSION, "numeric_value": float(v)}
+            {
+                "scorer_name": k,
+                "scorer_version": SCORER_VERSION,
+                "numeric_value": float(v),
+                **({"explanation": explanation} if explanation else {}),
+            }
             for k, v in (trial.rewards or {}).items()
         ]
         # A valid reward is a measurement; pass/fail needs a threshold Harbor does not define.

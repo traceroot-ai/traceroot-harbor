@@ -141,7 +141,7 @@ def _register(client: Client, part: PartitionPlan, version_id: str) -> tuple[str
 
 def _result_body(part: PartitionPlan, tp: Any, with_trace: bool) -> dict[str, Any]:
     t = tp.trial
-    candidate = {
+    candidate: dict[str, Any] = {
         "trial_uuid": t.uuid,
         "trial_name": t.name,
         "rep_ordinal": tp.rep_ordinal,
@@ -156,6 +156,12 @@ def _result_body(part: PartitionPlan, tp: Any, with_trace: bool) -> dict[str, An
             "output": t.n_output_tokens,
         },
     }
+    if t.verifier_grade is not None:
+        candidate["verifier_grade"] = t.verifier_grade
+    if t.verifier_stdout:
+        candidate["verifier_stdout"] = t.verifier_stdout[:4000]
+    if t.verifier_stderr:
+        candidate["verifier_stderr"] = t.verifier_stderr[:2000]
     body: dict[str, Any] = {
         "test_case_id": tp.result_key,
         "input": part.cases[tp.case_id]["input"],

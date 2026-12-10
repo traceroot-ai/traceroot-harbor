@@ -48,6 +48,10 @@ class Trial:
     rewards_unusable: bool = False
     reward_keys: tuple[str, ...] = ()  # every reward name Harbor wrote, numeric or not
     step_trajectories: list[tuple[int, str, dict[str, Any]]] = field(default_factory=list)
+    phases: dict[str, tuple[datetime | None, datetime | None]] = field(default_factory=dict)
+    verifier_grade: dict[str, Any] | None = None
+    verifier_stdout: str | None = None
+    verifier_stderr: str | None = None
 
     @property
     def exception_types(self) -> list[str]:
@@ -275,6 +279,39 @@ def _task_lock_for(
     return None
 
 
+def _read_plain_text(path: Path, max_bytes: int = 16384) -> str | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        text = path.read_bytes()[:max_bytes].decode("utf-8", errors="replace").strip()
+        return text or None
+    except OSError:
+        return None
+
+
+def _read_plain_json_dict(path: Path) -> dict[str, Any] | None:
+    if path.is_symlink() or not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError, RecursionError):
+        return None
+
+
+def _read_phases(raw: dict[str, Any]) -> dict[str, tuple[datetime | None, datetime | None]]:
+    out: dict[str, tuple[datetime | None, datetime | None]] = {}
+    for phase in ("environment_setup", "agent_setup", "agent_execution", "verifier"):
+        entry = raw.get(phase)
+        if not isinstance(entry, dict):
+            continue
+        start = parse_time(entry.get("started_at"))
+        end = parse_time(entry.get("finished_at"))
+        if start is not None or end is not None:
+            out[phase] = (start, end)
+    return out
+
+
 def _trial_from(
     trial_dir: Path, raw: dict[str, Any], job_lock: dict[str, Any] | None, used: set[int]
 ) -> Trial:
@@ -315,6 +352,7 @@ def _trial_from(
         trial_dir, raw.get("step_results"), agent_cfg.get("resume_trajectory") is True, warnings
     )
     task_name = str(raw.get("task_name") or "")
+    verifier_dir = trial_dir / "verifier"
     return Trial(
         dir=trial_dir,
         raw=raw,
@@ -343,6 +381,10 @@ def _trial_from(
         rewards_unusable=rewards_unusable,
         reward_keys=reward_keys,
         step_trajectories=step_trajectories,
+        phases=_read_phases(raw),
+        verifier_grade=_read_plain_json_dict(verifier_dir / "grade.json"),
+        verifier_stdout=_read_plain_text(verifier_dir / "test-stdout.txt"),
+        verifier_stderr=_read_plain_text(verifier_dir / "test-stderr.txt", max_bytes=8192),
     )
 
 
