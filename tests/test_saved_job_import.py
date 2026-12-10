@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from traceroot_harbor import cli
+from traceroot_harbor import cli, importer
 from traceroot_harbor.client import Client
 from traceroot_harbor.jobdir import read_job
 from traceroot_harbor.plan import build_plan
@@ -32,7 +32,7 @@ def test_import_and_verify_reject_incomplete_job_before_api_access(
     result_path.write_text(json.dumps(result))
     (root / "b__1" / "result.json").unlink()
     connect = Mock()
-    monkeypatch.setattr(cli, "_client", connect)
+    monkeypatch.setattr(importer, "connect", connect)
 
     assert cli.main([command, str(root)]) == cli.DATA_MISMATCH
     expected = "still running" if unfinished else "Trial count mismatch"
