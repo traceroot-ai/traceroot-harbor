@@ -1,22 +1,27 @@
 # traceroot-harbor
 
 Import a finished [Harbor](https://github.com/harbor-framework/harbor) job into
-[TraceRoot](https://traceroot.ai) from the terminal. In **Evaluations**, you can review
-the imported trial results, verifier scores, and traces without rerunning the agent.
+[TraceRoot](https://traceroot.ai) from a saved job directory or automatically when
+`harbor run` finishes. View trial results, verifier scores, and traces in **Evaluations**.
 
 ## Quick start
 
-Use Python 3.12 or later. Clone this repository, then install from its root.
+### 1. Install
+
+Use Python 3.12 or later.
 
 ```bash
+git clone https://github.com/traceroot-ai/traceroot-harbor.git
+cd traceroot-harbor
 python3 -m venv .venv
 source .venv/bin/activate
 python -m pip install .
 ```
 
-Copy the destination project's key from **Settings → API Keys**. This Bash or zsh
-example reads the key without echoing it. For staging or self-hosted TraceRoot,
-use that deployment's URL.
+### 2. Configure your TraceRoot project
+
+Copy a project API key from **Settings → API Keys**. In Bash or zsh, enter it
+at the prompt below. For self-hosted TraceRoot, use your deployment's URL.
 
 ```bash
 printf 'TraceRoot project API key: ' >&2
@@ -26,32 +31,27 @@ export TRACEROOT_API_KEY
 export TRACEROOT_HOST_URL="https://app.traceroot.ai"
 ```
 
-Replace `jobs/my-job` with the saved job directory that contains Harbor's job-level
-`result.json`.
+### 3. Import a job
+
+**CLI for a saved job.** Pass the directory containing Harbor's top-level `result.json`.
 
 ```bash
-traceroot-harbor plan jobs/my-job
 traceroot-harbor import jobs/my-job
 ```
 
-Open **Evaluations** in the destination project to see the imported run.
-
-## Import automatically after a Harbor job
-
-Install this repository into the Python environment that runs Harbor. Set
-`TRACEROOT_HOST_URL` and `TRACEROOT_API_KEY` as above, then add `--plugin traceroot`
-to your Harbor command.
+**Harbor plugin for automatic import.** Install Harbor in the same Python
+environment as `traceroot-harbor`, then add `--plugin traceroot` to your usual
+`harbor run` command. This example uses your own local task and an `OPENAI_API_KEY`.
 
 ```bash
-python -m pip install .
+python -m pip install harbor
 harbor plugins list
 harbor run -p ./my-task -a codex -m openai/gpt-5-mini --plugin traceroot
 ```
 
-After Harbor saves the finished job, the plugin imports it and prints the
-TraceRoot run IDs. If synchronization fails or is still pending, the plugin
-reports it separately from the Harbor result. Run `traceroot-harbor import <job-dir>`
-with the same TraceRoot URL, project key, and local state to continue the import.
+Open **Evaluations** in your TraceRoot project to see the imported runs. If the
+plugin reports an incomplete sync, use the CLI with the same TraceRoot URL,
+project key, and local state to [resume the import](doc/import-behavior.md#limits).
 
 ## Commands
 
@@ -69,9 +69,8 @@ with the same TraceRoot URL, project key, and local state to continue the import
 
 ## Harbor agent import status
 
-Use [Harbor's Quick start](https://docs.harborframework.com/getting-started/quick-start)
-to run a job, then [import the saved job](doc/import-your-first-harbor-job.md)
-with `traceroot-harbor`.
+See [Harbor's Quick start](https://docs.harborframework.com/getting-started/quick-start)
+for task, agent, and model setup.
 
 | Harbor agent | TraceRoot import |
 | --- | --- |
