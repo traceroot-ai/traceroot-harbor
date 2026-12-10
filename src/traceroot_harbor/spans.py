@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 from harbor_atif2otel.convert import convert_trajectory
@@ -80,9 +81,147 @@ def _sid(*parts: str) -> bytes:
     return hashlib.sha256(":".join(parts).encode()).digest()[:8]
 
 
+def _dt_to_ns(dt: datetime | None) -> int:
+    return int(dt.timestamp() * 1_000_000_000) if dt else 0
+
+
 def _ns(trial: Trial, which: str) -> int:
     t = trial.started_at if which == "start" else (trial.finished_at or trial.started_at)
-    return int(t.timestamp() * 1_000_000_000) if t else 0
+    return _dt_to_ns(t)
+
+
+def _append_lifecycle_spans(rs: ResourceSpans, root: Span, trial: Trial) -> None:
+    """Structure Harbor lifecycle phases under root:
+    root -> [environment_setup, agent_setup, agent_execution -> agent spans, verifier].
+    """
+    if not rs.scope_spans:
+        return
+    pre_spans: list[Span] = []
+    for phase in ("environment_setup", "agent_setup"):
+        window = trial.phases.get(phase)
+        if not window:
+            continue
+        p_start = _dt_to_ns(window[0]) or root.start_time_unix_nano
+        p_end = max(p_start, _dt_to_ns(window[1]) or p_start)
+        span = Span(
+            trace_id=root.trace_id,
+            span_id=_sid(trial.uuid, "phase", phase),
+            parent_span_id=root.span_id,
+            name=phase,
+            kind=Span.SPAN_KIND_INTERNAL,
+            start_time_unix_nano=p_start,
+            end_time_unix_nano=p_end,
+            status=Status(code=Status.STATUS_CODE_OK),
+        )
+        _set(span, KIND, "CHAIN")
+        _set(span, "harbor.phase", phase)
+        if phase == "agent_setup":
+            _set(span, "agent.name", trial.agent_name)
+        pre_spans.append(span)
+
+    exec_window = trial.phases.get("agent_execution")
+    exec_span: Span | None = None
+    existing_children = [
+        s
+        for ss in rs.scope_spans
+        for s in ss.spans
+        if s.span_id != root.span_id and s.parent_span_id == root.span_id
+    ]
+    if exec_window and existing_children:
+        e_start = _dt_to_ns(exec_window[0]) or root.start_time_unix_nano
+        e_end = max(e_start, _dt_to_ns(exec_window[1]) or root.end_time_unix_nano)
+        exec_span = Span(
+            trace_id=root.trace_id,
+            span_id=_sid(trial.uuid, "phase", "agent_execution"),
+            parent_span_id=root.span_id,
+            name="agent_execution",
+            kind=Span.SPAN_KIND_INTERNAL,
+            start_time_unix_nano=e_start,
+            end_time_unix_nano=e_end,
+            status=Status(code=Status.STATUS_CODE_OK),
+        )
+        _set(exec_span, KIND, "CHAIN")
+        _set(exec_span, "harbor.phase", "agent_execution")
+        _set(exec_span, "agent.name", trial.agent_name)
+        for child in existing_children:
+            child.parent_span_id = exec_span.span_id
+
+    post_spans: list[Span] = []
+    v_window = trial.phases.get("verifier")
+    has_verifier_detail = (
+        v_window is not None
+        or trial.verifier_grade is not None
+        or trial.verifier_stdout is not None
+        or trial.verifier_stderr is not None
+    )
+    if has_verifier_detail:
+        v_start = _dt_to_ns(v_window[0]) if v_window and v_window[0] else root.end_time_unix_nano
+        v_end = max(
+            v_start,
+            _dt_to_ns(v_window[1]) if v_window and v_window[1] else v_start,
+        )
+        v_status = Status(code=Status.STATUS_CODE_OK)
+        failed_list = (
+            trial.verifier_grade.get("failed")
+            if isinstance(trial.verifier_grade, dict)
+            else None
+        )
+        if isinstance(failed_list, list) and failed_list:
+            v_status = Status(
+                code=Status.STATUS_CODE_ERROR,
+                message=("failed: " + ", ".join(str(x) for x in failed_list))[:300],
+            )
+        elif trial.rewards and all(v <= 0 for v in trial.rewards.values()):
+            v_status = Status(
+                code=Status.STATUS_CODE_ERROR,
+                message="verifier returned 0 reward",
+            )
+        out_parts: list[str] = []
+        if trial.verifier_grade is not None:
+            out_parts.append(json.dumps(trial.verifier_grade, ensure_ascii=False, indent=2))
+        if trial.verifier_stdout and (
+            trial.verifier_grade is None or trial.verifier_stdout.strip() not in out_parts[0]
+        ):
+            out_parts.append(trial.verifier_stdout)
+        if trial.verifier_stderr:
+            out_parts.append(f"stderr:\n{trial.verifier_stderr}")
+        v_output = "\n\n".join(out_parts)[:_MAX_ATTR_CHARS] or (
+            json.dumps(trial.rewards, sort_keys=True) if trial.rewards else ""
+        )
+        v_span = Span(
+            trace_id=root.trace_id,
+            span_id=_sid(trial.uuid, "phase", "verifier"),
+            parent_span_id=root.span_id,
+            name="verifier",
+            kind=Span.SPAN_KIND_INTERNAL,
+            start_time_unix_nano=v_start,
+            end_time_unix_nano=v_end,
+            status=v_status,
+        )
+        _set(v_span, "traceroot.span.type", "SCORER")
+        _set(v_span, "harbor.phase", "verifier")
+        _set(v_span, "input.value", trial.task_name)
+        _set(v_span, "output.value", v_output)
+        v_meta: dict[str, Any] = {}
+        if trial.rewards:
+            _set(v_span, "harbor.verifier.rewards", json.dumps(trial.rewards, sort_keys=True))
+            v_meta["rewards"] = trial.rewards
+        if isinstance(failed_list, list):
+            _set(v_span, "harbor.verifier.failed", ", ".join(str(x) for x in failed_list))
+            v_meta["failed"] = failed_list
+        if v_meta:
+            _set(v_span, "traceroot.span.metadata", json.dumps(v_meta, ensure_ascii=False))
+        post_spans.append(v_span)
+
+    if pre_spans or exec_span or post_spans:
+        first_spans = list(rs.scope_spans[0].spans)
+        reordered = [first_spans[0], *pre_spans]
+        if exec_span is not None:
+            reordered.append(exec_span)
+        reordered.extend(first_spans[1:])
+        reordered.extend(post_spans)
+        del rs.scope_spans[0].spans[:]
+        rs.scope_spans[0].spans.extend(reordered)
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -379,6 +518,7 @@ def build_trace(trial: Trial) -> BuiltTrace:
         root.end_time_unix_nano = max(end_ns, start_ns)
     _set(root, "harbor.trial_uuid", trial.uuid)
     _set(root, "harbor.task_name", trial.task_name)
+    _append_lifecycle_spans(rs, root, trial)
     if trial.exceptions:
         root.status.code = Status.STATUS_CODE_ERROR
         root.status.message = ", ".join(trial.exception_types)[:500]
