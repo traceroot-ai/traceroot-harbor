@@ -26,6 +26,21 @@ If the steps exceed the recorded trial cost, verification reports `cost_conflict
 A trial without a trajectory still gets a minimal trace. If the model name is missing, token
 counts remain available in the result's candidate output but the trace has no token columns.
 
+## Traces and trial metadata
+
+- **Lifecycle and verifier spans.** When Harbor records phase timestamps on a trial, the importer
+  wraps them as `environment_setup`, `agent_setup`, and `agent_execution` spans and emits a
+  `SCORER` `verifier` span. Non-symlink `verifier/grade.json`, `verifier/test-stdout.txt`, and
+  `verifier/test-stderr.txt` files are summarized into score explanations and candidate output.
+- **LLM and tool spans.** ATIF trajectory steps are nested so tool calls appear under the
+  preceding LLM step, preserving tool outputs, error states, reasoning, and cache/token metrics.
+- **Environment and MCP names.** The root span metadata records `environment_type` and configured
+  `mcp_servers` names (read from the trial config or `task.toml`). Server URLs, headers, and
+  credentials are never uploaded.
+- **External links.** Tasks or agents can attach flat string maps (for example, live browser
+  viewer or recording URLs) in `artifacts/links.json`, `verifier/links.json`, or
+  `agent_result.metadata` inside `result.json`. Symlinks and credential-like keys are ignored.
+
 ## Limits
 
 - **Task inputs.** The importer reads `instruction.md` from the task path in `lock.json`.
