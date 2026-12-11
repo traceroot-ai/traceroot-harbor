@@ -1,0 +1,44 @@
+version = "1.0"
+
+[task]
+name = "traceroot/pay-rent-smol-notte-cdp"
+description = "Bayline pay-rent benchmark task on Harbor + SmolVM + Notte CDP + traceroot-harbor"
+keywords = ["personal-agent", "pay_bill", "smol", "notte", "cdp", "bayline"]
+
+[metadata]
+difficulty = "medium"
+category = "pay_bill"
+tags = ["public", "personal", "smol-notte-cdp"]
+
+[verifier]
+timeout_sec = 60.0
+
+[agent]
+timeout_sec = 420.0
+
+[environment]
+docker_image = "node:22-bookworm"
+cpus = 2
+memory_mb = 4096
+storage_mb = 10240
+workdir = "/workspace"
+
+[[environment.mcp_servers]]
+name = "browser"
+transport = "streamable-http"
+url = "__BROWSER_MCP_URL__"
+
+[[environment.mcp_servers]]
+name = "baymail"
+transport = "streamable-http"
+url = "__BAYLINE_BASE_URL__/s/mcp/baymail/mcp"
+
+[[environment.mcp_servers]]
+name = "baychat"
+transport = "streamable-http"
+url = "__BAYLINE_BASE_URL__/s/mcp/baychat/mcp"
+
+[[environment.mcp_servers]]
+name = "baycal"
+transport = "streamable-http"
+url = "__BAYLINE_BASE_URL__/s/mcp/baycal/mcp"

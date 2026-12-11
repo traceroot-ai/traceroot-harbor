@@ -14,10 +14,11 @@ and writes `/workspace/answer.json`. The verifier checks the output and writes
 ## Prerequisites
 
 1. Python 3.12+ with `harbor[smol]` and `traceroot-harbor` installed in the **same**
-   environment:
+   environment (`--python 3.12` ensures `uv` fetches Python 3.12 even on hosts whose
+   system Python is 3.11):
 
    ```bash
-   uv tool install "harbor[smol]" --with "git+https://github.com/traceroot-ai/traceroot-harbor.git"
+   uv tool install --python 3.12 "harbor[smol]" --with "git+https://github.com/traceroot-ai/traceroot-harbor.git"
    ```
 
    *(If you want to run with Docker instead of SmolVM, install `harbor` instead of `harbor[smol]`.)*
@@ -51,6 +52,8 @@ harbor run \
   -y
 ```
 
+To run on Linux/cloud hosts without `/dev/kvm`, use Smol Cloud by setting `SMOL_CLOUD_TOKEN`
+and adding `--ek target=cloud` to `harbor run`.
 To run with Docker instead of SmolVM, swap `-e smol` for `-e docker`.
 To run with Codex instead of Claude Code, swap `-a claude-code -m anthropic/claude-sonnet-5-5`
 for `-a codex -m openai/gpt-5-mini` (with `OPENAI_API_KEY`).
