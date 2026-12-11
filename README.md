@@ -95,8 +95,11 @@ project key, and local state to [resume the import](doc/import-behavior.md#limit
 
 ## Examples
 
-- [SmolVM + Notte MCP smoke test](examples/smol-notte-smoke-test/README.md) — end-to-end
-  Harbor task using SmolVM (or Docker), Notte Hosted MCP, and `--plugin traceroot`.
+- [SmolVM + Notte MCP smoke test](examples/smol-notte-smoke-test/README.md) — minimal
+  end-to-end Harbor task using SmolVM (or Docker), Notte Hosted MCP, and `--plugin traceroot`.
+- [Bayline `pay-rent` demo](examples/bayline-pay-rent/README.md) — realistic multi-service
+  benchmark task from `personal-agent-bench` using SmolVM, Notte CDP + Playwright MCP,
+  and `--plugin traceroot`.
 
 ## Harbor agent import status
 

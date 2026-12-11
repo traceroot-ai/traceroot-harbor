@@ -1,0 +1,80 @@
+{
+  "owner": "Kai Lindqvist",
+  "sites": {
+    "baymail": {
+      "url": "__BAYLINE_BASE_URL__/s/baymail",
+      "username": "kai.lindqvist@baymail.example",
+      "password": "tidepool-Orca-42"
+    },
+    "baychat": {
+      "url": "__BAYLINE_BASE_URL__/s/baychat",
+      "username": "kai",
+      "password": "tidepool-Orca-42"
+    },
+    "baycal": {
+      "url": "__BAYLINE_BASE_URL__/s/baycal",
+      "username": "kai.lindqvist@baymail.example",
+      "password": "tidepool-Orca-42"
+    },
+    "coastbank": {
+      "url": "__BAYLINE_BASE_URL__/s/coastbank",
+      "username": "kailindqvist",
+      "password": "Fog!bank-sunset-77"
+    },
+    "pierbank": {
+      "url": "__BAYLINE_BASE_URL__/s/pierbank",
+      "username": "kai@paperkite.example",
+      "password": "pierbank-Anchor-2026"
+    },
+    "piercard": {
+      "url": "__BAYLINE_BASE_URL__/s/piercard",
+      "username": "kai@paperkite.example",
+      "password": "tally-Kite-9"
+    },
+    "beg": {
+      "url": "__BAYLINE_BASE_URL__/s/beg",
+      "username": "kai.lindqvist@baymail.example",
+      "password": "Bpg-volt-5520"
+    },
+    "cityparking": {
+      "url": "__BAYLINE_BASE_URL__/s/cityparking",
+      "username": "8KTF219",
+      "password": "park-Meter-88"
+    },
+    "peerpay": {
+      "url": "__BAYLINE_BASE_URL__/s/peerpay",
+      "username": "kai.lindqvist@baymail.example",
+      "password": "zap-Zap-2026"
+    },
+    "bayrent": {
+      "url": "__BAYLINE_BASE_URL__/s/bayrent",
+      "username": "kai.lindqvist@baymail.example",
+      "password": "nest-Folsom-3B"
+    },
+    "bayshop": {
+      "url": "__BAYLINE_BASE_URL__/s/bayshop",
+      "username": "kai.lindqvist@baymail.example",
+      "password": "bayshop-Box-77"
+    },
+    "localswap": {
+      "url": "__BAYLINE_BASE_URL__/s/localswap",
+      "username": "kai.lindqvist@baymail.example",
+      "password": "bay-Side-450"
+    },
+    "baywallet": {
+      "url": "__BAYLINE_BASE_URL__/s/baywallet",
+      "username": "kai.lindqvist@baymail.example",
+      "password": "baywallet-Coin-31"
+    }
+  },
+  "api": {
+    "pierbank": {
+      "base_url": "__BAYLINE_BASE_URL__/s/pierbank/api/v1",
+      "token": "pierbank_live_7f3a9c21d4e8b605"
+    },
+    "piercard": {
+      "base_url": "__BAYLINE_BASE_URL__/s/piercard/api/v1",
+      "token": "tc_live_51b0e7aa93c24f18"
+    }
+  }
+}
