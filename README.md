@@ -74,7 +74,17 @@ for task, agent, and model setup.
 
 | Harbor agent | TraceRoot import |
 | --- | --- |
-| `codex` | **Verified.** Jobs from Harbor evaluations with Codex can be imported into TraceRoot. |
-| `claude-code` | **Verified.** Jobs from Harbor evaluations with Claude Code can be imported into TraceRoot. |
-| `pi` | Pending |
-| `opencode` | Pending |
+| `codex` | **Verified** |
+| `claude-code` | **Verified** |
+| `pi` | **Verified** |
+| `opencode` | **Verified** |
+
+## Bring your own harness
+
+Any coding agent or custom harness can use the same import workflow once Harbor
+saves a complete job in its standard format. For detailed traces, write `agent/trajectory.json` in
+each trial using [Harbor's ATIF format](https://docs.harborframework.com/agents/atif).
+
+Run `traceroot-harbor import <job-dir>` for a saved job, or add `--plugin traceroot`
+to `harbor run` to import it automatically when the job finishes. View the results
+and traces in TraceRoot **Evaluations**.
