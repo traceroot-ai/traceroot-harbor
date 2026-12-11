@@ -14,6 +14,8 @@ from .state import State, default_state_dir
 from .upload import DEFAULT_IMPORT_WAIT_SECONDS, ImportReport, import_job
 from .verify import VerifyReport, verify_job
 
+DEFAULT_HOST_URL = "https://app.traceroot.ai"
+
 
 class JobNotReadyError(Exception):
     """The saved job is unfinished or missing completed trial results."""
@@ -25,9 +27,11 @@ class ConfigurationError(Exception):
 
 def connect() -> Client:
     """Create a client from the TraceRoot settings in the current process."""
-    host, key = os.environ.get("TRACEROOT_HOST_URL"), os.environ.get("TRACEROOT_API_KEY")
-    if not host or not key:
-        raise ConfigurationError("set TRACEROOT_HOST_URL and TRACEROOT_API_KEY")
+    raw_host = os.environ.get("TRACEROOT_HOST_URL")
+    host = raw_host.strip() if raw_host and raw_host.strip() else DEFAULT_HOST_URL
+    key = os.environ.get("TRACEROOT_API_KEY")
+    if not key or not key.strip():
+        raise ConfigurationError("set TRACEROOT_API_KEY")
     try:
         return Client(host, key)
     except ValueError as exc:

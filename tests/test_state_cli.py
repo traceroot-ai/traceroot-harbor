@@ -228,8 +228,57 @@ def test_plugin_reports_missing_destination_without_exiting(monkeypatch, tmp_pat
 
     _finish_plugin_job(job, None)
 
-    assert "TraceRoot import failed: set TRACEROOT_HOST_URL and TRACEROOT_API_KEY" in caplog.text
+    assert "TraceRoot import failed: set TRACEROOT_API_KEY" in caplog.text
     assert shlex.join(["traceroot-harbor", "import", str(job)]) in caplog.text
+
+
+def test_connect_defaults_host_url_to_cloud(monkeypatch):
+    monkeypatch.delenv("TRACEROOT_HOST_URL", raising=False)
+    monkeypatch.setenv("TRACEROOT_API_KEY", "synthetic-test-key")
+
+    client = importer.connect()
+    try:
+        assert client.host == importer.DEFAULT_HOST_URL == "https://app.traceroot.ai"
+    finally:
+        client.close()
+
+
+def test_connect_blank_host_url_uses_default(monkeypatch):
+    monkeypatch.setenv("TRACEROOT_HOST_URL", "   ")
+    monkeypatch.setenv("TRACEROOT_API_KEY", "synthetic-test-key")
+
+    client = importer.connect()
+    try:
+        assert client.host == "https://app.traceroot.ai"
+    finally:
+        client.close()
+
+
+def test_connect_respects_custom_host_url(monkeypatch):
+    monkeypatch.setenv("TRACEROOT_HOST_URL", " http://localhost:8000/ ")
+    monkeypatch.setenv("TRACEROOT_API_KEY", "synthetic-test-key")
+
+    client = importer.connect()
+    try:
+        assert client.host == "http://localhost:8000"
+    finally:
+        client.close()
+
+
+def test_connect_rejects_invalid_host_url(monkeypatch):
+    monkeypatch.setenv("TRACEROOT_HOST_URL", "http://example.com")
+    monkeypatch.setenv("TRACEROOT_API_KEY", "synthetic-test-key")
+
+    with pytest.raises(importer.ConfigurationError, match="plain http"):
+        importer.connect()
+
+
+def test_connect_rejects_blank_api_key(monkeypatch):
+    monkeypatch.delenv("TRACEROOT_HOST_URL", raising=False)
+    monkeypatch.setenv("TRACEROOT_API_KEY", "   ")
+
+    with pytest.raises(importer.ConfigurationError, match="set TRACEROOT_API_KEY"):
+        importer.connect()
 
 
 def test_auth_failure_is_a_usage_error_not_a_retryable_sync_failure(monkeypatch, tmp_path, capsys):
