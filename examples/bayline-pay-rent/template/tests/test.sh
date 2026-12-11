@@ -4,7 +4,7 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 mkdir -p /logs/verifier
 
-curl -fsS "__BAYLINE_BASE_URL__/__grade" -o /logs/verifier/grade.json
+curl -fsS --retry 3 --retry-delay 2 "__BAYLINE_BASE_URL__/__grade" -o /logs/verifier/grade.json
 
 if [ -f "$SCRIPT_DIR/links.json" ]; then
   cp "$SCRIPT_DIR/links.json" /logs/verifier/links.json

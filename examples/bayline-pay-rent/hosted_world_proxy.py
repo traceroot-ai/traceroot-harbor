@@ -105,7 +105,9 @@ class HostedWorldProxy:
                 host = v.decode("latin1").strip()
             elif kl == b"x-forwarded-proto":
                 proto = v.decode("latin1").split(",")[0].strip()
-        if host.endswith(".trycloudflare.com"):
+        if host.endswith(
+            (".trycloudflare.com", ".lhr.life", ".pinggy-free.link", ".pinggy.net", ".ts.net")
+        ):
             proto = "https"
         return _clean_public_base(f"{proto}://{host}")
 

@@ -22,24 +22,30 @@ A realistic multi-service benchmark task from
 ## Prerequisites
 
 1. Python 3.12+ with `harbor[smol]` and `traceroot-harbor` installed in the **same**
-   environment:
+   environment (`--python 3.12` ensures `uv` fetches Python 3.12 even on hosts whose
+   system Python is 3.11):
 
    ```bash
-   uv tool install "harbor[smol]" --with "git+https://github.com/traceroot-ai/traceroot-harbor.git"
+   uv tool install --python 3.12 "harbor[smol]" --with "git+https://github.com/traceroot-ai/traceroot-harbor.git"
    ```
 
-2. Node.js 20+ (for `npx @playwright/mcp@0.0.68`) and the `notte` CLI (`pip install notte`).
+2. Node.js 20+ (for `npx @playwright/mcp@0.0.68`) and `uv` (used below to invoke
+   `notte-sdk` on both macOS and Linux without needing Homebrew's `notte` binary).
 3. A checkout of [traceroot-ai/personal-agent-bench](https://github.com/traceroot-ai/personal-agent-bench)
-   with its dependencies installed (unless you already have a hosted Bayline URL).
-4. An HTTPS tunnel that can forward local ports to a public origin (for example,
-   [Tailscale Funnel](https://tailscale.com/kb/1223/funnel) or ngrok) so the Notte cloud
-   browser and SmolVM can reach your local Bayline world and Playwright MCP bridge.
+   with its dependencies installed (`uv sync`), unless you already have a hosted Bayline URL.
+4. An HTTPS tunnel that forwards local ports to a public origin so the Notte cloud
+   browser and SmolVM can reach your local Bayline proxy and Playwright MCP bridge.
+   [Tailscale Funnel](https://tailscale.com/kb/1223/funnel) or [Pinggy](https://pinggy.io/)
+   (`ssh -p 443 -R0:127.0.0.1:8788 a.pinggy.io`) work well; avoid free `localhost.run`,
+   which throttles concurrent MCP traffic.
 5. API keys in your shell:
 
    ```bash
    export TRACEROOT_API_KEY="..."      # TRACEROOT_HOST_URL defaults to https://app.traceroot.ai
    export NOTTE_API_KEY="..."
    export ANTHROPIC_API_KEY="..."      # or OPENAI_API_KEY when using -a codex
+   # Required only when running Smol Cloud (--ek target=cloud) on hosts without /dev/kvm:
+   export SMOL_CLOUD_TOKEN="..."
    ```
 
 ## Step 1: Start the Bayline world proxy
@@ -55,7 +61,7 @@ Python environment so `bayline`, `world`, and `uvicorn` are available):
   --port 8788
 ```
 
-Expose port `8788` over HTTPS (example with Tailscale Funnel):
+Expose port `8788` over HTTPS (Tailscale Funnel example; or use `ssh -p 443 -R0:127.0.0.1:8788 a.pinggy.io`):
 
 ```bash
 tailscale funnel --bg 8788
@@ -71,15 +77,32 @@ curl -fsS "$BAYLINE_BASE_URL/__health"
 
 ## Step 2: Start a Notte CDP session and Playwright MCP bridge
 
-Create a Notte browser session and capture its session ID, CDP WebSocket URL, and Live Viewer URL:
+Create a Notte browser session with `notte-sdk` (`headless=True` is required for remote
+Notte sessions and still includes Live Viewer and session replay) and capture its session ID,
+CDP WebSocket URL, and Live Viewer URL:
 
 ```bash
-notte sessions start --headless=false -o json > /tmp/notte_session.json
-export NOTTE_SESSION_ID="$(jq -r '.session_id' /tmp/notte_session.json)"
-export NOTTE_VIEWER_URL="$(notte sessions viewer "$NOTTE_SESSION_ID")"
-NOTTE_CDP_URL="$(notte sessions cdp-url "$NOTTE_SESSION_ID")"
+uv run --python 3.12 --with notte-sdk python - <<'PY'
+import json, os, pathlib
+from notte_sdk import NotteClient
 
-echo "Live Viewer: $NOTTE_VIEWER_URL"
+client = NotteClient(api_key=os.environ["NOTTE_API_KEY"])
+sess = client.sessions.start(headless=True)
+dbg = client.sessions.debug_info(session_id=sess.session_id)
+out = pathlib.Path("/tmp/notte_session.json")
+out.write_text(json.dumps({
+    "session_id": sess.session_id,
+    "cdp_url": dbg.ws.cdp,
+    "viewer_url": dbg.debug_url,
+}, indent=2))
+out.chmod(0o600)
+print("Session ID:", sess.session_id)
+print("Live Viewer:", dbg.debug_url)
+PY
+
+export NOTTE_SESSION_ID="$(jq -r '.session_id' /tmp/notte_session.json)"
+export NOTTE_VIEWER_URL="$(jq -r '.viewer_url' /tmp/notte_session.json)"
+NOTTE_CDP_URL="$(jq -r '.cdp_url' /tmp/notte_session.json)"
 ```
 
 In a second terminal, bridge that CDP endpoint over HTTP MCP (pin `0.0.68` and
@@ -94,7 +117,8 @@ npx -y @playwright/mcp@0.0.68 \
   --output-mode stdout
 ```
 
-Expose port `8939` over HTTPS (example with Tailscale Funnel on a subpath):
+Expose port `8939` over HTTPS (Tailscale Funnel subpath example; or start a second
+Pinggy tunnel on port `8939` and append `/mcp`):
 
 ```bash
 tailscale funnel --bg --set-path /pw-mcp 8939
@@ -124,7 +148,9 @@ Before each repeat run on the same proxy instance, reset the Bayline SQLite data
 curl -fsS -X POST "$BAYLINE_BASE_URL/__reset"
 ```
 
-Run the trial:
+Run the trial (on Apple Silicon or Linux with `/dev/kvm`, `-e smol` runs locally; on
+cloud boxes without `/dev/kvm`, add `--ek target=cloud` with `SMOL_CLOUD_TOKEN` set, or
+use `-e docker`):
 
 ```bash
 harbor run \
@@ -147,6 +173,11 @@ Stop the Notte session when done (archives the recording and stops billing) and 
 your tunnel:
 
 ```bash
-notte sessions stop "$NOTTE_SESSION_ID" -y
+uv run --python 3.12 --with notte-sdk python -c '
+import os
+from notte_sdk import NotteClient
+NotteClient(api_key=os.environ["NOTTE_API_KEY"]).sessions.stop(session_id=os.environ["NOTTE_SESSION_ID"])
+'
+rm -f /tmp/notte_session.json
 tailscale funnel --https=443 off
 ```
