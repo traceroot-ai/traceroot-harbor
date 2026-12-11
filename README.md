@@ -93,6 +93,11 @@ project key, and local state to [resume the import](doc/import-behavior.md#limit
 - [Import behavior, limits, and recovery](doc/import-behavior.md)
 - [Import your first Harbor job](doc/import-your-first-harbor-job.md)
 
+## Examples
+
+- [SmolVM + Notte MCP smoke test](examples/smol-notte-smoke-test/README.md) — end-to-end
+  Harbor task using SmolVM (or Docker), Notte Hosted MCP, and `--plugin traceroot`.
+
 ## Harbor agent import status
 
 See [Harbor's Quick start](https://docs.harborframework.com/getting-started/quick-start)
