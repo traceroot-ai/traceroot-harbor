@@ -4,6 +4,13 @@ See the [quick start](../README.md#quick-start) for installation and project
 setup. Each command accepts a saved Harbor job directory. Run `--help` on a
 command to see all of its options.
 
+## Environment variables
+
+| Variable | Required | Default | Notes |
+| --- | --- | --- | --- |
+| `TRACEROOT_API_KEY` | Yes | — | Project API key from TraceRoot **Settings → API Keys**. |
+| `TRACEROOT_HOST_URL` | No | `https://app.traceroot.ai` | Override for self-hosted TraceRoot. Must use `https://` except for loopback (`localhost`, `127.0.0.1`, `::1`). |
+
 ## Common options
 
 - Use `plan --out plan.json` to save the preview.

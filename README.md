@@ -8,30 +8,54 @@ Import a finished [Harbor](https://github.com/harbor-framework/harbor) job into
 
 ### 1. Install
 
-Use Python 3.12 or later.
+Use Python 3.12 or later. Install `harbor` and `traceroot-harbor` in the **same**
+Python environment so Harbor can discover the `traceroot` plugin.
+
+**With `uv`:**
 
 ```bash
-git clone https://github.com/traceroot-ai/traceroot-harbor.git
-cd traceroot-harbor
+uv tool install harbor --with "git+https://github.com/traceroot-ai/traceroot-harbor.git"
+```
+
+**With `pip` in a virtual environment:**
+
+```bash
 python3 -m venv .venv
 source .venv/bin/activate
-python -m pip install .
+python -m pip install harbor "git+https://github.com/traceroot-ai/traceroot-harbor.git"
 ```
+
+*(If you only need the standalone `traceroot-harbor` CLI to import already-saved jobs, you can omit `harbor`.)*
 
 ### 2. Configure your TraceRoot project
 
 Copy a project API key from **Settings → API Keys**. In Bash or zsh, enter it
-at the prompt below. For self-hosted TraceRoot, use your deployment's URL.
+at the prompt below. `TRACEROOT_HOST_URL` defaults to `https://app.traceroot.ai`;
+set it only if you are using a self-hosted TraceRoot deployment.
 
 ```bash
 printf 'TraceRoot project API key: ' >&2
 IFS= read -rs TRACEROOT_API_KEY
 printf '\n' >&2
 export TRACEROOT_API_KEY
-export TRACEROOT_HOST_URL="https://app.traceroot.ai"
+# Optional, for self-hosted TraceRoot only:
+# export TRACEROOT_HOST_URL="https://your-traceroot-host"
 ```
 
 ### 3. Import a job
+
+**Harbor plugin for automatic import.** Verify the plugin is registered, then add
+`--plugin traceroot` to any `harbor run` command (works with any Harbor environment
+backend such as `docker`, `smol`, `modal`, or `daytona`).
+
+```bash
+harbor plugins list
+harbor run -p ./my-task -a codex -m openai/gpt-5-mini --plugin traceroot
+```
+
+If automatic import encounters a transient error, the plugin logs a warning and
+prints a `traceroot-harbor import <job-dir>` command so you can retry without
+re-running the evaluation.
 
 **CLI for a saved job.** Pass the directory containing Harbor's top-level `result.json`.
 
@@ -39,19 +63,21 @@ export TRACEROOT_HOST_URL="https://app.traceroot.ai"
 traceroot-harbor import jobs/my-job
 ```
 
-**Harbor plugin for automatic import.** Install Harbor in the same Python
-environment as `traceroot-harbor`, then add `--plugin traceroot` to your usual
-`harbor run` command. This example uses your own local task and an `OPENAI_API_KEY`.
-
-```bash
-python -m pip install harbor
-harbor plugins list
-harbor run -p ./my-task -a codex -m openai/gpt-5-mini --plugin traceroot
-```
-
-Open **Evaluations** in your TraceRoot project to see the imported runs. If the
-plugin reports an incomplete sync, use the CLI with the same TraceRoot URL,
+Open **Evaluations** in your TraceRoot project to see the imported runs. If an
+import reports an incomplete sync, use the CLI with the same TraceRoot URL,
 project key, and local state to [resume the import](doc/import-behavior.md#limits).
+
+## What gets imported
+
+- **Evaluation runs & verifier details:** Dataset version, per-trial verifier rewards,
+  and grading explanations extracted from `verifier/grade.json`, `test-stdout.txt`,
+  and `test-stderr.txt`.
+- **Hierarchical traces:** Harbor lifecycle phase spans (`environment_setup`,
+  `agent_setup`, `agent_execution`), nested `LLM` → `TOOL` spans with tool outputs,
+  error states, reasoning, cache/token counts, and costs, plus a `SCORER` `verifier` span.
+- **Trial metadata:** `environment_type`, configured `mcp_servers` (server names only;
+  headers and credentials are never uploaded), and optional `external_links`
+  (see [import behavior](doc/import-behavior.md#traces-and-trial-metadata)).
 
 ## Commands
 
@@ -88,3 +114,15 @@ each trial using [Harbor's ATIF format](https://docs.harborframework.com/agents/
 Run `traceroot-harbor import <job-dir>` for a saved job, or add `--plugin traceroot`
 to `harbor run` to import it automatically when the job finishes. View the results
 and traces in TraceRoot **Evaluations**.
+
+## Troubleshooting
+
+- **`harbor plugins list` is empty or missing `traceroot`:** `harbor` and
+  `traceroot-harbor` are installed in different Python environments. Check `which harbor`
+  and reinstall both into the same virtual environment or `uv tool` environment.
+- **Repeated `harbor run` finishes immediately:** If you pass the same `--job-name`
+  and output directory as a completed job, Harbor resumes and skips completed trials.
+  Omit `--job-name` or choose a new name for a fresh run.
+- **Automatic plugin upload failed or timed out:** Your Harbor job results are still
+  saved locally. Re-run the `traceroot-harbor import <job-dir>` command printed in the
+  warning message.
