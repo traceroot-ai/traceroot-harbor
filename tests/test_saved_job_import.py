@@ -8,7 +8,7 @@ from unittest.mock import Mock
 import pytest
 
 from traceroot_harbor import cli, importer
-from traceroot_harbor.client import Client
+from traceroot_harbor.client import ApiError, Client
 from traceroot_harbor.jobdir import read_job
 from traceroot_harbor.plan import build_plan
 from traceroot_harbor.spans import KIND, build_trace
@@ -145,7 +145,7 @@ def test_import_keeps_run_pinned_to_the_cases_it_uploads(tmp_path):
             versions[current] = [
                 {key: value for key, value in c.items() if key != "op"} for c in changes
             ]
-        return {"dataset_version_id": idempotency_key}
+        return {"dataset_version_id": idempotency_key, "case_count": len(versions[idempotency_key])}
 
     def register(body):
         key = body["client_run_id"]
@@ -185,3 +185,160 @@ def test_import_keeps_run_pinned_to_the_cases_it_uploads(tmp_path):
     assert versions[second.dataset_version_id][0]["input"] == "A complete new task instruction."
     assert runs[second.run_id]["dataset_version_id"] == second.dataset_version_id
     assert client.upsert_result.call_args.args[1]["input"] == "A complete new task instruction."
+
+
+@pytest.mark.parametrize("retry_after_lost_reply", [False, True])
+@pytest.mark.parametrize("repair_conflict", ["none", "once", "always"])
+def test_import_repairs_a_first_publish_that_inherited_concurrent_cases(
+    tmp_path, retry_after_lost_reply, repair_conflict
+):
+    root = write_job(tmp_path, [{"task": "a", "rewards": {"reward": 1}}])
+    job = read_job(root)
+    plan = build_plan(job)
+    (part,) = plan.partitions
+    client = Mock(spec=Client)
+    current = None
+    other_case = {"test_case_id": "other", "input": "another job", "metadata": None}
+    versions = {"concurrent": {"other": other_case}}
+    replay = {}
+    proposals = []
+    repair_attempts = 0
+
+    def get_dataset(_id):
+        return {"current_dataset_version_id": current}
+
+    def publish(_id, *, base_version_id, changes, idempotency_key, **_):
+        nonlocal current, repair_attempts
+        proposals.append((base_version_id, idempotency_key))
+        if idempotency_key in replay:
+            version = replay[idempotency_key]
+        else:
+            if current is None:
+                # A distinct import won between get_dataset and publish. Core treats a
+                # null base as a content-addressed upsert over the now-current snapshot.
+                assert base_version_id is None
+                current = "concurrent"
+            elif base_version_id is not None and base_version_id != current:
+                raise ApiError(409, "base conflict")
+            if base_version_id is not None and idempotency_key != part.version_idempotency_key:
+                repair_attempts += 1
+                if repair_conflict == "always" or (
+                    repair_conflict == "once" and repair_attempts == 1
+                ):
+                    # A competing writer advanced the base again.
+                    newer = f"conflict-{repair_attempts}"
+                    versions[newer] = dict(versions[current])
+                    current = newer
+                    raise ApiError(409, "base conflict")
+            cases = dict(versions[current])
+            for change in changes:
+                case_id = change["test_case_id"]
+                if change["op"] == "delete":
+                    cases.pop(case_id, None)
+                else:
+                    cases[case_id] = {k: v for k, v in change.items() if k != "op"}
+            version = current = f"version-{len(versions)}"
+            versions[version] = cases
+            replay[idempotency_key] = version
+            if retry_after_lost_reply and len(proposals) == 1:
+                raise ApiError(0, "connection interrupted after commit")
+        return {"dataset_version_id": version, "case_count": len(versions[version])}
+
+    client.get_dataset.side_effect = get_dataset
+    client.get_version_cases.side_effect = lambda v: list(versions[v].values())
+    client.publish_version.side_effect = publish
+    client.register_run.side_effect = lambda body: {
+        "evaluation_run_id": "run",
+        "dataset_version_id": body["dataset_version_id"],
+    }
+    state = State(tmp_path / "state", "http://localhost:8000", "test", job.id)
+
+    if retry_after_lost_reply:
+        with pytest.raises(ApiError, match="connection interrupted"):
+            import_job(job, plan, client, state, stop_after="run")
+        client.register_run.assert_not_called()
+
+    if repair_conflict == "always":
+        with pytest.raises(ApiError, match="exactly the job's cases"):
+            import_job(job, plan, client, state, stop_after="run")
+        client.register_run.assert_not_called()
+        assert len(proposals) == 4 + retry_after_lost_reply
+        return
+
+    report = import_job(job, plan, client, state, stop_after="run")
+    version = report.partitions[0].dataset_version_id
+    assert versions[version] == part.cases
+    assert versions["concurrent"] == {"other": other_case}
+    assert len(versions["version-1"]) == 2  # the mixed snapshot remains immutable
+    assert client.register_run.call_args.args[0]["dataset_version_id"] == version
+    assert proposals[0][1] != proposals[-1][1]  # repair must bypass the bad idempotency replay
+    before = len(proposals)
+    import_job(job, plan, client, state, stop_after="run")
+    assert len(proposals) == before  # the matching current version remains reusable
+
+
+@pytest.mark.parametrize("mismatch", ["identity", "input", "metadata"])
+def test_import_validates_contents_of_equal_count_publish_replay(tmp_path, mismatch):
+    root = write_job(tmp_path, [{"task": "a", "rewards": {"reward": 1}}])
+    job = read_job(root)
+    plan = build_plan(job)
+    (part,) = plan.partitions
+    [case] = part.cases.values()
+    wrong = dict(case)
+    if mismatch == "identity":
+        wrong["test_case_id"] = "foreign"
+    elif mismatch == "input":
+        wrong["input"] = "different instruction"
+    else:
+        wrong["metadata"] = {"source": "different"}
+
+    client = Mock(spec=Client)
+    client.get_dataset.return_value = {"current_dataset_version_id": "previous"}
+    client.get_version_cases.side_effect = {"previous": [wrong], "repaired": [case]}.__getitem__
+    client.publish_version.side_effect = [
+        {"dataset_version_id": "previous", "case_count": 1},
+        {"dataset_version_id": "repaired", "case_count": 1},
+    ]
+    client.register_run.side_effect = lambda body: {
+        "evaluation_run_id": "run",
+        "dataset_version_id": body["dataset_version_id"],
+    }
+    state = State(tmp_path / "state", "http://localhost:8000", "test", job.id)
+
+    import_job(job, plan, client, state, stop_after="run")
+
+    assert client.register_run.call_args.args[0]["dataset_version_id"] == "repaired"
+    assert client.publish_version.call_count == 2
+    first, corrected = client.publish_version.call_args_list
+    assert first.kwargs["idempotency_key"] != corrected.kwargs["idempotency_key"]
+    assert corrected.kwargs["base_version_id"] == "previous"
+
+
+def test_import_resumes_after_published_version_readback_fails(tmp_path):
+    root = write_job(tmp_path, [{"task": "a", "rewards": {"reward": 1}}])
+    job = read_job(root)
+    plan = build_plan(job)
+    (part,) = plan.partitions
+    client = Mock(spec=Client)
+    client.get_dataset.side_effect = [
+        {"current_dataset_version_id": None},
+        {"current_dataset_version_id": "published"},
+    ]
+    client.publish_version.return_value = {"dataset_version_id": "published", "case_count": 1}
+    client.get_version_cases.side_effect = [
+        ApiError(503, "readback unavailable"),
+        list(part.cases.values()),
+    ]
+    client.register_run.return_value = {
+        "evaluation_run_id": "run",
+        "dataset_version_id": "published",
+    }
+    state = State(tmp_path / "state", "http://localhost:8000", "test", job.id)
+
+    with pytest.raises(ApiError, match="readback unavailable"):
+        import_job(job, plan, client, state, stop_after="run")
+    client.register_run.assert_not_called()
+
+    import_job(job, plan, client, state, stop_after="run")
+    assert client.publish_version.call_count == 1
+    assert client.register_run.call_args.args[0]["dataset_version_id"] == "published"

@@ -102,6 +102,7 @@ class FakeApi:
         self.posted = 0
         self.runs: dict[str, dict] = {}
         self.results: dict[str, dict] = {}
+        self.cases: list[dict] = []
 
     def close(self): ...
     def _maybe_fail(self):
@@ -115,10 +116,11 @@ class FakeApi:
         return {"current_dataset_version_id": None}
 
     def get_version_cases(self, *_):
-        return []
+        return self.cases
 
-    def publish_version(self, *a, **k):
-        return {"dataset_version_id": "v1"}
+    def publish_version(self, *a, changes, **k):
+        self.cases = [{k: v for k, v in case.items() if k != "op"} for case in changes]
+        return {"dataset_version_id": "v1", "case_count": len(self.cases)}
 
     def register_run(self, body):
         self.runs["r1"] = body

@@ -53,14 +53,18 @@ class ImportLimitError(Exception):
 
 
 def _version_cases_match(items: list[dict[str, Any]], part: PartitionPlan) -> bool:
-    return {
-        item["test_case_id"]: {
-            "test_case_id": item["test_case_id"],
-            "input": item.get("input"),
-            "metadata": item.get("metadata"),
+    return (
+        len(items) == len(part.cases)
+        and {
+            item["test_case_id"]: {
+                "test_case_id": item["test_case_id"],
+                "input": item.get("input"),
+                "metadata": item.get("metadata"),
+            }
+            for item in items
         }
-        for item in items
-    } == part.cases
+        == part.cases
+    )
 
 
 def _ensure_version(client: Client, part: PartitionPlan) -> str:
@@ -71,6 +75,7 @@ def _ensure_version(client: Client, part: PartitionPlan) -> str:
         {"op": "upsert", "test_case_id": cid, "input": c["input"], "metadata": c["metadata"]}
         for cid, c in sorted(part.cases.items())
     ]
+    repair = False
     for _ in range(4):
         dataset = client.get_dataset(part.dataset_id)
         current = dataset.get("current_dataset_version_id")
@@ -86,18 +91,36 @@ def _ensure_version(client: Client, part: PartitionPlan) -> str:
                 f"{len(changes)} dataset changes exceed the public limit of {MAX_VERSION_CHANGES}; "
                 "import a smaller job"
             )
+        key = part.version_idempotency_key
+        if repair:
+            # Reserve the repair key for explicit-base publications. Every
+            # successful repair targets the same content, so a later import
+            # can reuse the immutable snapshot even after the base changes.
+            if not current:
+                continue
+            key = "hbrv_" + digest("verified-version-repair", key)[:60]
         try:
             res = client.publish_version(
                 part.dataset_id,
                 base_version_id=current,
                 label=part.dataset_version_label,
                 changes=changes,
-                idempotency_key=part.version_idempotency_key,
+                idempotency_key=key,
             )
-            return str(res["dataset_version_id"])
         except ApiError as exc:
             if exc.status != 409:
                 raise
+            continue
+        # Publication can replay a previous snapshot. Read the immutable
+        # version by ID to verify the identities and fields Harbor supplies.
+        published = str(res["dataset_version_id"])
+        if res["case_count"] == len(part.cases) and _version_cases_match(
+            client.get_version_cases(published), part
+        ):
+            return published
+        repair = True
+    if repair:
+        raise ApiError(409, "could not publish a dataset version with exactly the job's cases")
     raise ApiError(409, "dataset version kept changing while publishing")
 
 

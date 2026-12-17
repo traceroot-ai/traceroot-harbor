@@ -68,5 +68,10 @@ counts remain available in the result's candidate output but the trace has no to
 - **Dataset size.** A version accepts at most 1,000 changes. The importer checks every partition's
   case count before writing. Deletions of stale cases also count and are checked at publication.
   The latest version reflects the last job imported into that dataset.
+- **Concurrent dataset publication.** Before registering a run, the importer verifies the
+  immutable dataset version's case IDs, inputs, and metadata. If a publication returns a
+  different snapshot, the importer retries against an explicit base. A matching historical
+  snapshot can be reused on reimport. If publication conflicts persist or the version cannot
+  be read, the import stops before registration and can be resumed.
 - **Cloud verification.** The public API exposes run summaries. Verifying which individual trial
   received each score requires the local acceptance suite's database checks.
