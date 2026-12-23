@@ -290,14 +290,36 @@ def _looks_sensitive_key(key: str) -> bool:
     return any(marker in low for marker in _CREDENTIAL_MARKERS)
 
 
-def _read_plain_text(path: Path, max_bytes: int = 16384) -> str | None:
+_LOG_CUT = "[earlier output left out]\n"
+
+
+def log_tail(text: str, limit: int) -> str:
+    """The end of a log in at most ``limit`` characters.
+
+    Test runners print failures and their summary last, after setup output, so a long log is cut
+    at the front.
+    """
+    if len(text) <= limit:
+        return text
+    room = limit - len(_LOG_CUT)
+    return _LOG_CUT + text[-room:] if room > 0 else ""
+
+
+def _read_log(path: Path, max_bytes: int = 16384) -> str | None:
+    """Read the last ``max_bytes`` of a verifier log."""
     if path.is_symlink() or not path.is_file():
         return None
     try:
-        text = path.read_bytes()[:max_bytes].decode("utf-8", errors="replace").strip()
-        return text or None
+        with path.open("rb") as log:
+            cut = log.seek(0, 2) > max_bytes
+            log.seek(-max_bytes if cut else 0, 2 if cut else 0)
+            data = log.read(max_bytes)
     except OSError:
         return None
+    if cut:  # the cut can land inside a UTF-8 character: drop its remaining bytes
+        data = data.lstrip(bytes(range(0x80, 0xC0)))
+    text = data.decode("utf-8", errors="replace").strip()
+    return (_LOG_CUT + text if cut else text) if text else None
 
 
 def _read_plain_json_dict(path: Path) -> dict[str, Any] | None:
@@ -461,8 +483,8 @@ def _trial_from(
         step_trajectories=step_trajectories,
         phases=_read_phases(raw),
         verifier_grade=_read_plain_json_dict(verifier_dir / "grade.json"),
-        verifier_stdout=_read_plain_text(verifier_dir / "test-stdout.txt"),
-        verifier_stderr=_read_plain_text(verifier_dir / "test-stderr.txt", max_bytes=8192),
+        verifier_stdout=_read_log(verifier_dir / "test-stdout.txt"),
+        verifier_stderr=_read_log(verifier_dir / "test-stderr.txt", max_bytes=8192),
         environment_type=environment_type,
         mcp_servers=_read_mcp_server_names(raw, task_lock),
         external_links=_read_external_links(trial_dir, raw),
