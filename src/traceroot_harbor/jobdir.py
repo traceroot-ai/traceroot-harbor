@@ -116,9 +116,32 @@ class Job:
         return float(value) if isinstance(value, (int, float)) else None
 
 
+def _encodable(value: Any) -> Any:
+    """The value with every lone surrogate in its strings and keys replaced by "?"."""
+    if isinstance(value, str):
+        return value.encode("utf-8", "replace").decode("utf-8")
+    if isinstance(value, list):
+        return [_encodable(v) for v in value]
+    if isinstance(value, dict):
+        return {_encodable(k): _encodable(v) for k, v in value.items()}
+    return value
+
+
+def _read_json(path: Path) -> Any:
+    """Parse a JSON file into values that can be sent as UTF-8.
+
+    JSON may escape half of a surrogate pair, for example when an agent cut its output
+    inside an emoji. json.loads keeps it, but neither protobuf nor an HTTP body can encode
+    it, so one such character would fail the import of the whole job.
+    """
+    text = path.read_text(encoding="utf-8")
+    value = json.loads(text)
+    return _encodable(value) if "\\ud" in text or "\\uD" in text else value
+
+
 def _load(path: Path) -> Any:
     try:
-        return json.loads(path.read_text(encoding="utf-8"))
+        return _read_json(path)
     except (OSError, ValueError, RecursionError) as exc:
         raise JobReadError(f"cannot read {path}: {exc}") from exc
 
@@ -196,7 +219,7 @@ def _read_trajectories(
     trajectory: dict[str, Any] | None = None
     if not main.is_symlink() and main.is_file():
         try:
-            data = json.loads(main.read_text(encoding="utf-8"))
+            data = _read_json(main)
             trajectory = data if isinstance(data, dict) else None
         except (OSError, ValueError, RecursionError):
             warnings.append("trajectory.json is unreadable; importing without it")
@@ -205,7 +228,7 @@ def _read_trajectories(
         if path.is_symlink():
             continue
         try:
-            data = json.loads(path.read_text(encoding="utf-8"))
+            data = _read_json(path)
         except (OSError, ValueError, RecursionError):
             warnings.append(f"{path.name} is unreadable and was skipped")
             continue
@@ -268,7 +291,7 @@ def _task_lock_for(
     own = trial_dir / "lock.json"
     if own.is_file():
         try:
-            data = json.loads(own.read_text(encoding="utf-8"))
+            data = _read_json(own)
             if isinstance(data, dict) and isinstance(data.get("task"), dict):
                 return dict(data["task"])
         except (OSError, ValueError, RecursionError):
@@ -304,7 +327,7 @@ def _read_plain_json_dict(path: Path) -> dict[str, Any] | None:
     if path.is_symlink() or not path.is_file():
         return None
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = _read_json(path)
         return data if isinstance(data, dict) else None
     except (OSError, ValueError, RecursionError):
         return None
@@ -503,7 +526,7 @@ def read_job(job_dir: str | Path) -> Job:
             warnings.append(f"{sub.name}: no result.json, skipped")
             continue
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            raw = _read_json(path)
         except (OSError, ValueError, RecursionError):
             warnings.append(f"{sub.name}: unreadable result.json, skipped")
             continue
