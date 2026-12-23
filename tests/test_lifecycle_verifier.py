@@ -8,7 +8,7 @@ from pathlib import Path
 import pytest
 from opentelemetry.proto.trace.v1.trace_pb2 import Status
 
-from traceroot_harbor.jobdir import read_job
+from traceroot_harbor.jobdir import _read_log, read_job
 from traceroot_harbor.plan import build_plan
 from traceroot_harbor.spans import _get, build_trace
 from traceroot_harbor.upload import _result_body
@@ -176,3 +176,64 @@ def test_verifier_that_ran_without_reward_marks_span_error(tmp_path: Path) -> No
     v_span = _verifier_span_for(tmp_path, {"task": "pay-rent", "valid": False})
     assert v_span.status.code == Status.STATUS_CODE_ERROR
     assert v_span.status.message == "verifier produced no usable reward"
+
+
+def _verifier_text(tmp_path: Path, files: dict[str, str]) -> dict[str, str]:
+    """Every place an import shows the verifier's log, for one failed trial."""
+    job_dir = write_job(
+        tmp_path,
+        [{"task": "t", "rewards": {"reward": 0}, "cost": 0.01, "traj": traj([0.01], 0.01)}],
+    )
+    verifier_dir = job_dir / "t__0" / "verifier"
+    verifier_dir.mkdir()
+    for name, text in files.items():
+        (verifier_dir / name).write_text(text, encoding="utf-8")
+    plan = build_plan(read_job(job_dir))
+    tp = plan.partitions[0].trials[0]
+    span = next(s for s in _spans(build_trace(tp.trial)) if s.name == "verifier")
+    candidate = json.loads(_result_body(plan.partitions[0], tp, with_trace=True)["candidate_output"])
+    return {
+        "explanation": tp.scores[0]["explanation"],
+        "span": _get(span, "output.value"),
+        "candidate": candidate.get("verifier_stdout", "") + candidate.get("verifier_stderr", ""),
+    }
+
+
+SETUP = "Unpacking package ...\n" * 2000
+SUMMARY = "FAILED test_outputs.py::test_total - assert 3 == 4\n1 failed, 5 passed in 0.42s"
+
+
+def test_long_verifier_log_keeps_the_test_summary(tmp_path: Path) -> None:
+    shown = _verifier_text(tmp_path, {"test-stdout.txt": SETUP + SUMMARY})
+    for place, text in shown.items():
+        assert text.startswith("[earlier output left out]\n"), place
+        assert text.endswith(SUMMARY), place
+    assert len(shown["explanation"]) <= 4800
+    assert len(shown["span"]) <= 10240
+
+
+def test_long_stdout_does_not_push_out_stderr(tmp_path: Path) -> None:
+    error = "ImportError: No module named 'solution'"
+    shown = _verifier_text(
+        tmp_path, {"test-stdout.txt": SETUP + SUMMARY, "test-stderr.txt": SETUP + error}
+    )
+    for place, text in shown.items():
+        assert SUMMARY in text, place
+        assert text.endswith(error), place
+    assert len(shown["explanation"]) <= 4800
+    assert len(shown["span"]) <= 10240
+
+
+@pytest.mark.parametrize("extra", range(3))
+def test_long_verifier_log_is_not_cut_inside_a_character(tmp_path: Path, extra: int) -> None:
+    log = tmp_path / "log.txt"
+    log.write_text("✓" * 100 + "x" * extra, encoding="utf-8")
+    text = _read_log(log, max_bytes=30)
+    assert text is not None and "\ufffd" not in text
+    assert text.endswith("✓" * 9 + "x" * extra)
+
+
+def test_short_verifier_log_is_unchanged(tmp_path: Path) -> None:
+    shown = _verifier_text(tmp_path, {"test-stdout.txt": SUMMARY, "test-stderr.txt": "warning"})
+    assert shown["explanation"] == f"{SUMMARY}\nstderr: warning"
+    assert shown["span"] == f"{SUMMARY}\n\nstderr:\nwarning"
