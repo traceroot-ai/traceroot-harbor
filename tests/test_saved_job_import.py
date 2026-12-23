@@ -185,3 +185,26 @@ def test_import_keeps_run_pinned_to_the_cases_it_uploads(tmp_path):
     assert versions[second.dataset_version_id][0]["input"] == "A complete new task instruction."
     assert runs[second.run_id]["dataset_version_id"] == second.dataset_version_id
     assert client.upsert_result.call_args.args[1]["input"] == "A complete new task instruction."
+
+
+def test_lone_surrogate_in_a_trajectory_does_not_fail_the_import(tmp_path):
+    # An agent that cut its output inside an emoji leaves half of a surrogate pair, which
+    # json.dumps writes as an escape and json.loads reads back.
+    trajectory = traj([0.1], 0.1)
+    trajectory["steps"][-1]["message"] = "cut \ud83d here, whole \U0001f642"
+    root = write_job(tmp_path, [{"task": "a", "traj": trajectory, "cost": 0.1}])
+
+    built = build_trace(read_job(root).trials[0])
+
+    text = built.request.SerializeToString().decode("utf-8", "ignore")
+    assert "cut ? here, whole \U0001f642" in text
+
+
+def test_lone_surrogate_in_a_trial_result_is_replaced(tmp_path):
+    root = write_job(tmp_path, [{"task": "a"}])
+    result_path = root / "a__0" / "result.json"
+    result = json.loads(result_path.read_text())
+    result["exception_info"] = {"exception_type": "AgentError", "exception_message": "\ud83d"}
+    result_path.write_text(json.dumps(result))
+
+    assert read_job(root).trials[0].exceptions[0]["exception_message"] == "?"
