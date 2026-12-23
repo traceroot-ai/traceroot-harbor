@@ -6,7 +6,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any
 
-from .jobdir import MISSING_REWARD_EXCEPTIONS, Trial
+from .jobdir import MISSING_REWARD_EXCEPTIONS, Trial, log_tail
 
 SCORER_VERSION = "1"
 
@@ -49,6 +49,10 @@ def _error_text(trial: Trial) -> str | None:
 
 def verifier_explanation(trial: Trial, max_chars: int = 4800) -> str | None:
     """Summarize verifier output (grade.json / stdout / stderr) for score explanations."""
+    stderr = ""
+    if trial.verifier_stderr:
+        stderr = "stderr: " + log_tail(trial.verifier_stderr, max_chars // 4)
+    room = max_chars - len(stderr) - 1
     parts: list[str] = []
     if trial.verifier_grade is not None:
         failed = trial.verifier_grade.get("failed")
@@ -57,13 +61,12 @@ def verifier_explanation(trial: Trial, max_chars: int = 4800) -> str | None:
         elif isinstance(failed, list):
             parts.append("all checks passed")
         parts.append(json.dumps(trial.verifier_grade, ensure_ascii=False, sort_keys=True))
+        parts = ["\n".join(parts)[:room]]
     elif trial.verifier_stdout:
-        parts.append(trial.verifier_stdout)
-    if trial.verifier_stderr:
-        parts.append(f"stderr: {trial.verifier_stderr}")
-    if not parts:
-        return None
-    return "\n".join(parts)[:max_chars]
+        parts.append(log_tail(trial.verifier_stdout, room))
+    if stderr:
+        parts.append(stderr)
+    return "\n".join(parts) or None
 
 
 def map_trial(trial: Trial, scorer_names: list[str]) -> MappedResult:

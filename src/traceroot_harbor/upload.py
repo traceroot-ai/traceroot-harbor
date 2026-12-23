@@ -10,7 +10,7 @@ from typing import Any
 
 from .client import ApiError, Client, trace_summary
 from .ids import digest
-from .jobdir import Job
+from .jobdir import Job, log_tail
 from .plan import JobPlan, PartitionPlan
 from .spans import BuiltTrace, build_trace
 from .state import State
@@ -159,9 +159,9 @@ def _result_body(part: PartitionPlan, tp: Any, with_trace: bool) -> dict[str, An
     if t.verifier_grade is not None:
         candidate["verifier_grade"] = t.verifier_grade
     if t.verifier_stdout:
-        candidate["verifier_stdout"] = t.verifier_stdout[:4000]
+        candidate["verifier_stdout"] = log_tail(t.verifier_stdout, 4000)
     if t.verifier_stderr:
-        candidate["verifier_stderr"] = t.verifier_stderr[:2000]
+        candidate["verifier_stderr"] = log_tail(t.verifier_stderr, 2000)
     if t.environment_type:
         candidate["environment_type"] = t.environment_type
     if t.mcp_servers:

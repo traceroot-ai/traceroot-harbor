@@ -20,7 +20,7 @@ from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
 from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span, Status
 
 from .ids import trace_id_hex
-from .jobdir import Trial
+from .jobdir import Trial, log_tail
 
 COST = "llm.cost.total"
 TOK_PROMPT = "llm.token_count.prompt"
@@ -189,15 +189,20 @@ def _append_lifecycle_spans(rs: ResourceSpans, root: Span, trial: Trial) -> None
                 message="verifier produced no usable reward",
             )
         out_parts: list[str] = []
+        stderr = ""
+        if trial.verifier_stderr:
+            stderr = "stderr:\n" + log_tail(trial.verifier_stderr, _MAX_ATTR_CHARS // 4)
+        room = _MAX_ATTR_CHARS - len(stderr) - 2
         if trial.verifier_grade is not None:
-            out_parts.append(json.dumps(trial.verifier_grade, ensure_ascii=False, indent=2))
+            grade = json.dumps(trial.verifier_grade, ensure_ascii=False, indent=2)
+            out_parts.append(grade[:room])
+            room -= len(out_parts[0]) + 2
         if trial.verifier_stdout and (
             trial.verifier_grade is None or trial.verifier_stdout.strip() not in out_parts[0]
         ):
-            out_parts.append(trial.verifier_stdout)
-        if trial.verifier_stderr:
-            out_parts.append(f"stderr:\n{trial.verifier_stderr}")
-        v_output = "\n\n".join(out_parts)[:_MAX_ATTR_CHARS] or (
+            out_parts.append(log_tail(trial.verifier_stdout, room))
+        out_parts.append(stderr)
+        v_output = "\n\n".join(p for p in out_parts if p) or (
             json.dumps(trial.rewards, sort_keys=True) if trial.rewards else ""
         )
         v_span = Span(
