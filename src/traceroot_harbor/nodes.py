@@ -29,10 +29,14 @@ class Context:
     """The first ``length`` messages of an append-only list.
 
     A compaction starts a new list, so the contexts of earlier calls stay valid.
+    ``turn`` holds the current turn's user and system messages, the only input that is left
+    when a trace is cut down to its smallest form.
     """
 
     messages: list[Message]
     length: int
+    turn: list[Message] = field(default_factory=list)
+    turn_length: int = 0
 
 
 @dataclass
