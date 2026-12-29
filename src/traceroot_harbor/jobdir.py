@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -54,8 +55,8 @@ class Trial:
     step_trajectories: list[tuple[int, str, dict[str, Any] | Document]] = field(
         default_factory=list
     )
-    # Earlier releases imported this trial without its trajectory, so too large a trajectory must
-    # not refuse the job now.
+    # Earlier releases could not read this trajectory and imported a minimal trace. So one that is
+    # too large must not refuse the job now, and a posted trace may have to be replaced.
     trajectory_optional: bool = False
     phases: dict[str, tuple[datetime | None, datetime | None]] = field(default_factory=dict)
     verifier_grade: dict[str, Any] | None = None
@@ -481,8 +482,18 @@ def _trial_from(
     environment_type = env_type_raw if isinstance(env_type_raw, str) and env_type_raw else None
     step_results, resumes = raw.get("step_results"), agent_cfg.get("resume_trajectory") is True
     step_trajectories: list[tuple[int, str, dict[str, Any] | Document]] = []
+    only_v2: list[str] = []
+
+    def read_v1_step(
+        agent_dir: Path, warnings: list[str]
+    ) -> tuple[dict[str, Any] | None, int]:
+        found, ignored = _read_v1(agent_dir, warnings)
+        if not found and os.path.lexists(agent_dir / "trajectory.atif.jsonl"):
+            only_v2.append(agent_dir.parent.name)
+        return found, ignored
+
     v1_steps, ignored_step_files = _read_step_trajectories(
-        trial_dir, step_results, resumes, warnings, _read_v1, _extends_session
+        trial_dir, step_results, resumes, warnings, read_v1_step, _extends_session
     )
     step_trajectories += v1_steps
     from_v2 = False
@@ -493,6 +504,11 @@ def _trial_from(
         if from_v2 := bool(document or step_documents):
             trajectory, subs = document, []
             step_trajectories += step_documents
+    elif only_v2:
+        warnings.append(
+            f"steps without an ATIF v1 trajectory were left out: {', '.join(only_v2)}. Their "
+            "ATIF v2 files are not read because the trial has a v1 trajectory"
+        )
     task_name = str(raw.get("task_name") or "")
     verifier_dir = trial_dir / "verifier"
     task_lock = _task_lock_for(trial_dir, task_name, job_lock, used)

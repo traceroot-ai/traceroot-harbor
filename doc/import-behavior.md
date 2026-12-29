@@ -73,7 +73,7 @@ The importer reads both versions of Harbor's trajectory format:
 | File in `agent/` or `steps/*/agent/` | Used |
 | --- | --- |
 | `trajectory.json` (ATIF v1) | Always, when it is readable. |
-| `trajectory.atif.jsonl` (ATIF v2) | When the trial has no readable v1 trajectory. |
+| `trajectory.atif.jsonl` (ATIF v2) | When the trial has no readable v1 trajectory. If only some steps have v1, a warning names the others. |
 | `trajectory.atif-e.jsonl` (ATIF v2 events) | Never. A trial with only this file gets the minimal trace and a warning. |
 
 Harbor writes both versions until 2027-03-31 for agents that support both. From 2027-04-01 it
@@ -83,7 +83,9 @@ files differ, so switching would count usage twice.
 
 From a v2 file, traces also show:
 
-- **Real durations** and recorded outcomes of model calls and tool calls.
+- **Recorded outcomes and times** of model calls and tool calls. A model span lasts as long as the
+  recorded inference time (`duration_ms`). Without that, it covers the whole step, including the
+  tool calls the step made.
 - **Subagents** under the tool call that started them, and model calls that a tool made itself.
 - **Discarded work.** Retries, rewinds, and losing candidates are agent spans named with the
   reason, such as `retry: claude-code`. Their usage counts only if the recorded trial cost has room
@@ -93,8 +95,9 @@ From a v2 file, traces also show:
   importer never opens a path or URL found in a trajectory.
 
 The importer skips unreadable lines with a warning. The trial gets the minimal trace and a warning
-if the v2 file is a symbolic link, is over 128 MiB, needs more than 49,000 spans, has no readable
-step, or is too large for one trace even in its smallest form.
+if the v2 file is a symbolic link, is over 128 MiB, has more than 50,000 steps and tool calls, or
+has no readable step. The same happens when the trial needs more than 50,000 spans or does not fit
+one trace even in its smallest form.
 
 **After an upgrade.** Earlier releases imported a trial that has only v2 as one minimal span.
 `verify` reports an incomplete sync for such a job until you run `import` again, which replaces the

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 
 import atif
 import pytest
@@ -203,6 +204,82 @@ def test_discarded_branches_count_only_when_the_trial_cost_has_room(
         assert _get(branch, "harbor.discarded.cost.total") == 0.01
 
 
+@pytest.mark.parametrize(
+    ("reason", "trial_cost", "tokens", "cost"),
+    [("subagent", None, 1010, 1.2), ("subagent", 1.2, 1010, 1.2), ("retry", 1.0, 1000, 1.0)],
+)
+def test_run_totals_cover_only_the_steps_of_that_run(tmp_path, reason, trial_cost, tokens, cost):
+    totals = {"total_input_tokens": 1000, "total_output_tokens": 100, "total_cost_usd": 1.0}
+    unmetered = _said("agent", "done", 2, actions=[_action("x")])
+    runs = {
+        "main": ({"final_metrics": totals}, [_said("user", "go", 1), unmetered]),
+        "child": (_child(reason, parent_action_id="x"), [_call("metered", 1, cost=0.2)]),
+    }
+    built = build_trace(_trial(tmp_path, runs, cost=trial_cost))
+    assert (_sum(built, TOK_PROMPT), built.cost_total) == (tokens, pytest.approx(cost))
+    assert built.cost_case == ("B" if trial_cost else "none")
+
+
+def test_totals_that_repeat_other_calls_are_not_counted(tmp_path):
+    totals = {"final_metrics": {"total_input_tokens": 1000}}
+    unmetered = _said("agent", "done", 2, actions=[_action("x")])
+    child = [_call("child", 1)]
+    # Some v1 agents add their subagents to the totals, and the upgrade to v2 keeps those.
+    upgraded = {**totals, "extensions": {"com.harborframework.v1": {"schema_version": "ATIF-v1.7"}}}
+    runs = {"main": (upgraded, [unmetered]), "sub": (_child("subagent"), child)}
+    assert _sum(build_trace(_trial(tmp_path / "upgraded", runs)), TOK_PROMPT) == 10
+    # Totals of a run with copied steps include the copies.
+    copied = _call("one", 1, original_trajectory_id="main", original_trajectory_reason="fork")
+    runs = {
+        "main": ({}, [_call("one", 1)]),
+        "fork": (_child("fork", **totals), [copied, unmetered]),
+    }
+    assert _sum(build_trace(_trial(tmp_path / "copied", runs)), TOK_PROMPT) == 10
+
+
+def test_odd_but_valid_records(tmp_path):
+    routed = {"extensions": {"com.harborframework.v1": {"llm_call_count": 0}}}
+    text_numbers = {**_call("two", 2), "metrics": {"input_tokens": "10", "output_tokens": "2"}}
+    steps = [_said("agent", "routed", 1, actions=[_action("a")], **routed), text_numbers]
+    steps.append(_call("same id", 2))
+    text = v2_file({"main": ({}, steps)})
+    header, trajectory, *rest = text.splitlines()
+    repeated = trajectory.replace('"name": "a"', '"name": "other"')
+    assert repeated != trajectory
+    trial = _trial(tmp_path, "\n".join([header, trajectory, *rest, repeated]))
+    built = build_trace(trial)
+    assert _outline(built) == [
+        (0, "a", "AGENT"),
+        (1, "bash", "TOOL"),
+        (1, "m", "LLM"),
+        (1, "m", "LLM"),
+    ]
+    assert _sum(built, TOK_PROMPT) == 20
+    assert any("repeated trajectory" in w for w in trial.warnings)
+
+
+def test_runs_without_a_model_use_the_parent_or_trial_model(tmp_path):
+    nameless = {"agent": {"name": "a"}}
+    named = {"agent": {"name": "a", "model": {"name": "big"}}}
+    runs = {
+        "main": (nameless, [_call("one", 1)]),
+        "fork": (_child("fork", **named), [_call("two", 1)]),
+        "sub": ({**nameless, "parent_trajectory_id": "fork"}, [_call("three", 1)]),
+    }
+    built = build_trace(_trial(tmp_path, runs))
+    models = [_get(_llm(built, text), "llm.model_name") for text in ("one", "two", "three")]
+    assert models == ["m", "big", "big"]
+
+
+def test_steps_that_are_all_copied_from_elsewhere_are_the_only_record(tmp_path):
+    copied = {"original_trajectory_id": "(unknown)", "original_trajectory_reason": "continuation"}
+    steps = [_said("user", "go", 1, **copied), _call("one", 2, **copied)]
+    built = build_trace(_trial(tmp_path / "all", {"main": ({}, steps)}))
+    assert (_sum(built, TOK_PROMPT), _get(_spans(built)[0], "input.value")) == (10, "go")
+    built = build_trace(_trial(tmp_path / "some", {"main": ({}, [*steps, _call("two", 3)])}))
+    assert _sum(built, TOK_PROMPT) == 10
+
+
 @pytest.mark.parametrize("source_in_file", [True, False])
 def test_merged_candidate_counts_once(tmp_path, source_in_file):
     copied = {"original_trajectory_id": "arm", "original_trajectory_reason": "candidate"}
@@ -217,6 +294,27 @@ def test_merged_candidate_counts_once(tmp_path, source_in_file):
     assert _input(built, "end") == ["go", "won"]
     parent = next(s for s in _spans(built) if s.span_id == _llm(built, "won").parent_span_id)
     assert parent.name == ("candidate: a" if source_in_file else "a")
+
+
+@pytest.mark.parametrize("parent_in_file", [True, False])
+def test_a_candidates_copied_prefix_is_not_a_merged_winner(tmp_path, parent_in_file):
+    copied = {"original_trajectory_id": "main", "original_trajectory_reason": "candidate"}
+    prefix = [_said("user", "go", 1, **copied), _call("one", 2, **copied)]
+    runs = {"main": ({}, [_said("user", "go", 1), _call("one", 2)])} if parent_in_file else {}
+    runs["x"] = (_child("candidate"), [*prefix, _call("x", 3)])
+    runs["y"] = (_child("candidate"), [*prefix, _call("y", 3)])
+    built = build_trace(_trial(tmp_path, runs, cost=0.01 if parent_in_file else None))
+    assert _sum(built, TOK_PROMPT) == (10 if parent_in_file else 20)
+    assert built.cost_case == ("B" if parent_in_file else "none")
+
+
+def test_a_winner_merged_last_gives_the_run_its_output(tmp_path):
+    copied = {"original_trajectory_id": "arm", "original_trajectory_reason": "candidate"}
+    runs = {
+        "main": ({}, [_said("user", "go", 1), _call("won", 2, **copied)]),
+        "arm": (_child("candidate"), [_call("won", 2)]),
+    }
+    assert _get(_spans(build_trace(_trial(tmp_path, runs)))[0], "output.value") == "won"
 
 
 @pytest.mark.parametrize(
@@ -239,6 +337,33 @@ def test_compaction_changes_what_later_calls_see(tmp_path, compaction, seen):
     built = build_trace(_trial(tmp_path, {"main": (record, steps)}))
     assert _input(built, "end") == seen
     assert "context-management" in [s.name for s in _spans(built)]
+
+
+def test_a_branch_compaction_drops_the_summary_it_inherited(tmp_path):
+    prompt = {"agent": {"name": "a", "system_instructions": "rules"}}
+
+    def compact(step_id, summary):
+        compaction = {"boundary": "replace", "summary": summary}
+        return {"step_id": step_id, "source": "system", "compaction": compaction}
+
+    runs = {
+        "main": (prompt, [_said("user", "go", 1), compact(2, "old summary"), _call("one", 3)]),
+        "fork": (
+            _child("fork", parent_steps_excluded=True, **prompt),
+            [_call("before", 3), compact(4, "new summary"), _call("after", 5)],
+        ),
+    }
+    built = build_trace(_trial(tmp_path, runs))
+    assert _input(built, "before") == ["rules", "old summary"]
+    assert _input(built, "after") == ["rules", "new summary"]
+
+
+def test_a_branch_without_its_parent_keeps_its_own_system_prompt(tmp_path):
+    record = _child("retry", parent_steps_excluded=True)
+    record["agent"] = {"name": "a", "system_instructions": "rules"}
+    built = build_trace(_trial(tmp_path, {"branch": (record, [_call("one", 3)])}))
+    assert _input(built, "one")[0] == "rules"
+    assert "not in this file" in _input(built, "one")[1]
 
 
 def test_stored_and_changed_content_is_noted_and_never_opened(tmp_path):
@@ -266,6 +391,19 @@ def test_times_stay_inside_the_trial(tmp_path):
     for span in _spans(built):
         assert T0 * 10**9 <= span.start_time_unix_nano <= span.end_time_unix_nano
         assert span.end_time_unix_nano <= (T0 + 30) * 10**9
+
+
+def test_model_duration_ends_the_call_and_not_its_tools(tmp_path):
+    slow = _call("one", 2, _action("a", end_time=_at(20)), start_time=_at(1), end_time=_at(20))
+    slow["metrics"]["duration_ms"] = 3000
+    last = _call("two", 3)
+    last["metrics"]["duration_ms"] = 1e300
+    built = build_trace(_trial(tmp_path, {"main": ({}, [_said("user", "go", 1), slow, last])}))
+    times = [
+        ((s.start_time_unix_nano / 10**9) - T0, (s.end_time_unix_nano / 10**9) - T0)
+        for s in (_llm(built, "one"), _llm(built, "two"))
+    ]
+    assert times == [(1, 4), (20, 30)]
 
 
 def test_v1_wins_when_both_files_exist(tmp_path):
@@ -299,6 +437,23 @@ def test_multistep_trials_read_v2_from_each_step(tmp_path, resumes):
         ["s1"] if resumes else ["s1", "s2"]
     )
     assert (_sum(built, TOK_PROMPT), built.cost_total) == (20, pytest.approx(0.02))
+
+
+def test_steps_with_only_v2_are_named_when_v1_wins(tmp_path):
+    job = write_job(tmp_path, [{"task": "a", "uuid": "u"}])
+    result = job / "a__0" / "result.json"
+    raw = json.loads(result.read_text())
+    raw["step_results"] = [{"step_name": "s1"}, {"step_name": "s2"}]
+    result.write_text(json.dumps(raw))
+    v2 = v2_file({"main": ({}, [_call("one", 1)])})
+    files = {"s1": ("trajectory.json", json.dumps(traj([0.1], 0.1))), "s2": (atif_v2.FILE_NAME, v2)}
+    for name, (file, text) in files.items():
+        agent_dir = job / "a__0" / "steps" / name / "agent"
+        agent_dir.mkdir(parents=True)
+        (agent_dir / file).write_text(text)
+    trial = read_job(job).trials[0]
+    assert [name for _, name, _ in trial.step_trajectories] == ["s1"]
+    assert any("s2" in w and "v2" in w for w in trial.warnings)
 
 
 # ---------------------------------------------------------------- files that cannot be trusted
@@ -355,6 +510,45 @@ def test_wrong_types_and_bad_text_do_not_stop_the_trial(tmp_path):
     assert any(str(_get(s, "output.value")).startswith("caf") for s in _spans(built))
 
 
+@pytest.mark.parametrize(
+    ("limit", "value", "sign"),
+    [
+        ("MAX_RECORDS", 5, "has more than 5"),
+        ("MAX_RUN_DEPTH", 2, "nested too deeply"),
+        ("MAX_COPIED_MESSAGES", 0, "earlier steps are left out here"),
+        ("MAX_COPIED_MESSAGES", 0, "too many context changes"),
+        ("MAX_ACTION_DEPTH", 1, None),
+    ],
+)
+def test_limits_on_hostile_files(tmp_path, monkeypatch, limit, value, sign):
+    nested = [_action("a"), _action("b", parent_action_id="a"), _action("c", parent_action_id="b")]
+    compaction = {"boundary": "replace", "summary": "s"}
+    runs = {
+        "main": (
+            {},
+            [
+                _call("one", 1, *nested),
+                {"step_id": 2, "source": "system", "compaction": compaction},
+                _call("two", 3),
+            ],
+        ),
+        "fork": (_child("fork", parent_steps_excluded=True), [_call("three", 4)]),
+        "deep": ({"parent_trajectory_id": "fork"}, [_call("four", 1)]),
+    }
+
+    def read(directory):
+        trial = _trial(directory, runs)
+        built = build_trace(trial)
+        deepest_tool = max((d for d, _, kind in _outline(built) if kind == "TOOL"), default=0)
+        return str(trial.warnings) + str(built.request), deepest_tool
+
+    text, depth = read(tmp_path / "default")
+    assert (sign is None or sign not in text) and depth == 4
+    monkeypatch.setattr(atif_v2, limit, value)
+    text, depth = read(tmp_path / "limited")
+    assert sign in text if sign else depth == 3
+
+
 def test_links_pipes_and_large_files_are_refused(tmp_path, monkeypatch):
     job = write_job(tmp_path, [{"task": t, "cost": 0.5} for t in "abcde"])
     elsewhere = tmp_path / "elsewhere"
@@ -377,13 +571,26 @@ def test_links_pipes_and_large_files_are_refused(tmp_path, monkeypatch):
         assert build_trace(trial).cost_case == "fallback"
 
 
-def test_too_large_a_trajectory_does_not_refuse_the_job(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "limits", [{"TARGET_REQUEST_BYTES": 100, "REQUEST_LIMIT_BYTES": 100}, {"MAX_SPANS": 3}]
+)
+def test_too_large_a_trajectory_does_not_refuse_the_job(tmp_path, monkeypatch, limits):
     trial = _trial(tmp_path, {"main": ({}, [_call("one", 1)])}, cost=0.5)
-    monkeypatch.setattr(spans_module, "TARGET_REQUEST_BYTES", 100)
-    monkeypatch.setattr(spans_module, "REQUEST_LIMIT_BYTES", 100)
+    # Harbor's phases count too: root, call, residual cost and verifier are four spans.
+    trial.phases["verifier"] = (trial.started_at, trial.finished_at)
+    for name, value in limits.items():
+        monkeypatch.setattr(spans_module, name, value)
     built = build_trace(trial)
-    assert (built.cost_case, built.span_count, built.cost_total) == ("fallback", 1, 0.5)
+    assert (built.cost_case, built.span_count, built.cost_total) == ("fallback", 2, 0.5)
     assert any("too large" in w for w in built.warnings)
+
+
+def test_many_turns_are_read_in_linear_time(tmp_path):
+    steps = [_said("user", "go", i) for i in range(1, 15_001)]
+    trial = _trial(tmp_path, {"main": ({}, steps)})
+    start = time.process_time()
+    atif_v2.read_trajectory(trial.trajectory, "u")
+    assert time.process_time() - start < 3  # about 0.2 s, and 10 s when each turn counts the others
 
 
 # ---------------------------------------------------------------- the same run in v1 and v2

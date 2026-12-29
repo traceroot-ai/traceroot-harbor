@@ -8,7 +8,7 @@ so the usage must be normalized before it is sent.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
@@ -48,6 +48,7 @@ TOKEN_KEYS = (TOK_PROMPT, TOK_COMPLETION, TOK_TOTAL, TOK_CACHE, TOK_CACHE_WRITE)
 COST_TOLERANCE = 1e-7
 REQUEST_LIMIT_BYTES = 16 * 1024 * 1024  # the import refuses a job with a larger trace
 TARGET_REQUEST_BYTES = 15 * 1024 * 1024
+MAX_SPANS = 50_000  # TraceRoot answers 200 to a larger batch and then drops it
 _MAX_ATTR_CHARS = 10240
 # Harbor's verifier exceptions whose names do not contain "verifier" (harbor/verifier/verifier.py).
 _VERIFIER_EXCEPTION_TYPES = frozenset(
@@ -256,11 +257,16 @@ def _with_lifecycle_spans(spans: list[Span], root: Span, trial: Trial) -> list[S
     return [spans[0], *pre_spans, *([exec_span] if exec_span else []), *spans[1:], *post_spans]
 
 
-def _descendants(span_id: bytes, children: dict[bytes, list[Span]]) -> list[Span]:
+def _descendants(
+    span_id: bytes, children: dict[bytes, list[Span]], without: Collection[bytes] = ()
+) -> list[Span]:
+    """All spans below a span, except the ones named in ``without`` and everything below them."""
     out: list[Span] = []
     stack = list(children.get(span_id, []))
     while stack:
         s = stack.pop()
+        if s.span_id in without:
+            continue
         out.append(s)
         stack.extend(children.get(s.span_id, []))
     return out
@@ -297,7 +303,7 @@ def _read_one(
     """One trajectory file as a tree, and how many recorded trajectories it leaves out."""
     if isinstance(trajectory, atif_v2.Document):
         window = _ns(trial, "start"), _dt_to_ns(trial.finished_at)
-        return atif_v2.read_trajectory(trajectory, seed, window), 0
+        return atif_v2.read_trajectory(trajectory, seed, window, trial.model or ""), 0
     siblings = siblings or []
     ignored = count_not_embedded(trajectory, siblings)
     if siblings and not trajectory.get("subagent_trajectories"):
@@ -490,9 +496,10 @@ def build_trace(trial: Trial) -> BuiltTrace:
         try:
             root, warnings = _read(trial)
             built = _fit_request(trial, root, "none", warnings)
-            if not trial.trajectory_optional or built.request.ByteSize() <= REQUEST_LIMIT_BYTES:
+            too_large = built.request.ByteSize() > REQUEST_LIMIT_BYTES
+            if not trial.trajectory_optional or not (too_large or built.span_count > MAX_SPANS):
                 return built
-            problem = "trajectory is too large for one trace, also in its smallest form"
+            problem = f"trajectory is too large for one trace ({built.span_count} spans)"
         except Exception as exc:  # noqa: BLE001  the agent wrote it, it must not stop the job
             problem = f"trajectory could not be converted ({type(exc).__name__})"
     warning = f"{problem}: minimal trace carries the trial's recorded usage"
@@ -556,13 +563,16 @@ def _build(
             children.setdefault(s.parent_span_id, []).append(s)
     roots = [s for s in spans if not s.parent_span_id]
     root = roots[0]
+    own_usage = {s.span_id for s, p in zip(spans, planned, strict=True) if p.node.own_usage}
     # 1. Aggregates (agent, turn, subagent roots) that restate usage their LLM descendants
     #    already carry: keep the numbers as plain metadata and out of the usage attributes.
     uncounted_tokens = False
     for s in spans:
         if _get(s, KIND) == "LLM":
             continue
-        desc = [d for d in _descendants(s.span_id, children) if _get(d, KIND) == "LLM"]
+        other_runs = own_usage if s.span_id in own_usage else ()
+        below = _descendants(s.span_id, children, other_runs)
+        desc = [d for d in below if _get(d, KIND) == "LLM"]
         if _get(s, COST) is not None and any(_get(d, COST) is not None for d in desc):
             _set(s, "harbor.reported_cost_total", _remove(s, COST))
             _set(s, OP, "invoke_agent")
