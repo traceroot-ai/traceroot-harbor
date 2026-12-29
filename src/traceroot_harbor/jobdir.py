@@ -5,10 +5,14 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    from .atif_v2 import Document
 
 # Exceptions after which Harbor has no reward at all (the verifier produced nothing).
 MISSING_REWARD_EXCEPTIONS = frozenset({"RewardFileNotFoundError", "RewardFileEmptyError"})
@@ -41,13 +45,18 @@ class Trial:
     n_input_tokens: int | None
     n_cache_tokens: int | None
     n_output_tokens: int | None
-    trajectory: dict[str, Any] | None
+    trajectory: dict[str, Any] | Document | None
     subagent_trajectories: list[dict[str, Any]] = field(default_factory=list)
     warnings: list[str] = field(default_factory=list)
     # A reward map was recorded but none of its values is a number.
     rewards_unusable: bool = False
     reward_keys: tuple[str, ...] = ()  # every reward name Harbor wrote, numeric or not
-    step_trajectories: list[tuple[int, str, dict[str, Any]]] = field(default_factory=list)
+    step_trajectories: list[tuple[int, str, dict[str, Any] | Document]] = field(
+        default_factory=list
+    )
+    # Earlier releases imported this trial without its trajectory, so too large a trajectory must
+    # not refuse the job now.
+    trajectory_optional: bool = False
     phases: dict[str, tuple[datetime | None, datetime | None]] = field(default_factory=dict)
     verifier_grade: dict[str, Any] | None = None
     verifier_stdout: str | None = None
@@ -216,12 +225,26 @@ def _read_trajectories(
     return trajectory, subs
 
 
-def _read_step_trajectories(
-    trial_dir: Path, step_results: Any, resumes: bool, warnings: list[str]
-) -> tuple[list[tuple[int, str, dict[str, Any]]], int]:
+def _read_v1(agent_dir: Path, warnings: list[str]) -> tuple[dict[str, Any] | None, int]:
+    trajectory, subs = _read_trajectories(agent_dir, warnings)
+    ignored = count_not_embedded(trajectory, subs) if trajectory else 0
+    if trajectory and subs and not trajectory.get("subagent_trajectories"):
+        trajectory["subagent_trajectories"] = subs
+    return trajectory, ignored
+
+
+def _read_step_trajectories[T: (dict[str, Any], Document)](
+    trial_dir: Path,
+    step_results: Any,
+    resumes: bool,
+    warnings: list[str],
+    read: Callable[[Path, list[str]], tuple[T | None, int]],
+    extends: Callable[[T, T], bool],
+) -> tuple[list[tuple[int, str, T]], int]:
+    """The step trajectories, and how many files next to them are ignored."""
     if not isinstance(step_results, list):
         return [], 0
-    trajectories: list[tuple[int, str, dict[str, Any]]] = []
+    trajectories: list[tuple[int, str, T]] = []
     ignored: list[int] = []
     for index, step in enumerate(step_results, start=1):
         name = _obj(step).get("step_name")
@@ -236,15 +259,12 @@ def _read_step_trajectories(
         except (OSError, RuntimeError, ValueError):
             warnings.append(f"step {index}: agent directory was unreadable")
             continue
-        trajectory, subs = _read_trajectories(agent_dir, warnings)
+        trajectory, extra = read(agent_dir, warnings)
         if not trajectory:
             continue
-        extra = count_not_embedded(trajectory, subs)
-        if subs and not trajectory.get("subagent_trajectories"):
-            trajectory["subagent_trajectories"] = subs
         if resumes and trajectories:
             previous_index, previous_name, previous = trajectories[-1]
-            if _extends_session(previous, trajectory):
+            if extends(previous, trajectory):
                 # Harbor can save cumulative snapshots of a resumed session.
                 # The latest snapshot already contains the previous model calls.
                 trajectories[-1] = (previous_index, previous_name, trajectory)
@@ -274,6 +294,25 @@ def _extends_session(previous: dict[str, Any], current: dict[str, Any]) -> bool:
         and isinstance(new_steps, list)
         and new_steps[: len(old_steps)] == old_steps
     )
+
+
+def _read_v2(
+    trial_dir: Path, step_results: Any, resumes: bool, warnings: list[str]
+) -> tuple[Document | None, list[tuple[int, str, Document]]]:
+    from .atif_v2 import read_document  # it builds on this module
+
+    found: list[str] = []
+    steps, _ = _read_step_trajectories(
+        trial_dir,
+        step_results,
+        resumes,
+        found,
+        lambda agent_dir, warnings: (read_document(agent_dir, warnings), 0),
+        lambda old, new: new.extends(old),
+    )
+    document = None if steps else read_document(trial_dir / "agent", found)
+    warnings.extend(w for w in found if w not in warnings)
+    return document, steps
 
 
 def _task_lock_for(
@@ -434,14 +473,26 @@ def _trial_from(
         reward_valid = bool(rewards) and not exceptions
         warnings.append("result has no reward_valid; validity inferred from exceptions")
     cost, n_in, n_cache, n_out = _agent_totals(raw)
+    trajectory: dict[str, Any] | Document | None
     trajectory, subs = _read_trajectories(trial_dir / "agent", warnings)
     agent_cfg = _obj(_obj(raw.get("config")).get("agent"))
     env_cfg = _obj(_obj(raw.get("config")).get("environment"))
     env_type_raw = env_cfg.get("type")
     environment_type = env_type_raw if isinstance(env_type_raw, str) and env_type_raw else None
-    step_trajectories, ignored_step_files = _read_step_trajectories(
-        trial_dir, raw.get("step_results"), agent_cfg.get("resume_trajectory") is True, warnings
+    step_results, resumes = raw.get("step_results"), agent_cfg.get("resume_trajectory") is True
+    step_trajectories: list[tuple[int, str, dict[str, Any] | Document]] = []
+    v1_steps, ignored_step_files = _read_step_trajectories(
+        trial_dir, step_results, resumes, warnings, _read_v1, _extends_session
     )
+    step_trajectories += v1_steps
+    from_v2 = False
+    # Harbor often writes both versions. A trial that has v1 may already be imported from it, and
+    # the spans of the two differ, so switching would leave stale spans and count usage twice.
+    if not trajectory and not step_trajectories:
+        document, step_documents = _read_v2(trial_dir, step_results, resumes, warnings)
+        if from_v2 := bool(document or step_documents):
+            trajectory, subs = document, []
+            step_trajectories += step_documents
     task_name = str(raw.get("task_name") or "")
     verifier_dir = trial_dir / "verifier"
     task_lock = _task_lock_for(trial_dir, task_name, job_lock, used)
@@ -473,6 +524,7 @@ def _trial_from(
         rewards_unusable=rewards_unusable,
         reward_keys=reward_keys,
         step_trajectories=step_trajectories,
+        trajectory_optional=from_v2,
         phases=_read_phases(raw),
         verifier_grade=_read_plain_json_dict(verifier_dir / "grade.json"),
         verifier_stdout=_read_plain_text(verifier_dir / "test-stdout.txt"),

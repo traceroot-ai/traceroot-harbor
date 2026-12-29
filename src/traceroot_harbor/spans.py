@@ -18,7 +18,7 @@ from opentelemetry.proto.common.v1.common_pb2 import InstrumentationScope
 from opentelemetry.proto.resource.v1.resource_pb2 import Resource
 from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span, Status
 
-from .atif_v1 import read_trajectory
+from . import atif_v1, atif_v2
 from .history import (
     CONTENT_CAPS,
     FLOORS,
@@ -288,23 +288,38 @@ def _fallback(trial: Trial) -> Node:
     return node
 
 
+def _read_one(
+    trial: Trial,
+    trajectory: dict[str, Any] | atif_v2.Document,
+    seed: str,
+    siblings: list[dict[str, Any]] | None = None,
+) -> tuple[Node, int]:
+    """One trajectory file as a tree, and how many recorded trajectories it leaves out."""
+    if isinstance(trajectory, atif_v2.Document):
+        window = _ns(trial, "start"), _dt_to_ns(trial.finished_at)
+        return atif_v2.read_trajectory(trajectory, seed, window), 0
+    siblings = siblings or []
+    ignored = count_not_embedded(trajectory, siblings)
+    if siblings and not trajectory.get("subagent_trajectories"):
+        trajectory = {**trajectory, "subagent_trajectories": siblings}
+    node, unreferenced = atif_v1.read_trajectory(trajectory, seed)
+    return node, unreferenced + ignored
+
+
 def _read(trial: Trial) -> tuple[Node, list[str]]:
     """The trial's trajectories as one tree. Step trajectories share one trial root."""
     if trial.step_trajectories:
         root, unreferenced = _trial_node(trial), trial.ignored_step_files
         for index, name, trajectory in trial.step_trajectories:
-            node, count = read_trajectory(trajectory, f"{trial.uuid}:step:{index}")
+            node, count = _read_one(trial, trajectory, f"{trial.uuid}:step:{index}")
             node.name = name
             node.attrs["harbor.step_index"] = index
             root.children.append(node)
             unreferenced += count
     else:
-        trajectory, siblings = trial.trajectory or {}, trial.subagent_trajectories
-        ignored = count_not_embedded(trajectory, siblings)
-        if siblings and not trajectory.get("subagent_trajectories"):
-            trajectory = {**trajectory, "subagent_trajectories": siblings}
-        root, unreferenced = read_trajectory(trajectory, trial.uuid)
-        unreferenced += ignored
+        root, unreferenced = _read_one(
+            trial, trial.trajectory or {}, trial.uuid, trial.subagent_trajectories
+        )
     warning = (
         f"{unreferenced} recorded trajectories (subagent, continuation or summarization) are not "
         "referenced by a tool result and were left out of the trace"
@@ -330,19 +345,21 @@ class _Planned:
     node: Node
     parent: bytes
     nested: bool  # inside a tool call, so in a subagent
+    discarded: bool  # in a branch the agent threw away
     contents: list[_Content]
 
 
 def _plan(root: Node) -> list[_Planned]:
     planned: list[_Planned] = []
-    stack: list[tuple[Node, Node | None, bool]] = [(root, None, False)]
+    stack: list[tuple[Node, Node | None, bool, bool]] = [(root, None, False, False)]
     while stack:
-        node, parent, nested = stack.pop()
+        node, parent, nested, discarded = stack.pop()
+        discarded = discarded or node.discarded
         contents = _contents(node, parent, nested)
         parent_id = span_id(parent.seed) if parent else b""
-        planned.append(_Planned(node, parent_id, nested, contents))
+        planned.append(_Planned(node, parent_id, nested, discarded, contents))
         inside = nested or node.kind == "TOOL"
-        stack.extend((child, node, inside) for child in reversed(node.children))
+        stack.extend((child, node, inside, discarded) for child in reversed(node.children))
     return planned
 
 
@@ -472,7 +489,10 @@ def build_trace(trial: Trial) -> BuiltTrace:
     if trial.step_trajectories or trial.trajectory:
         try:
             root, warnings = _read(trial)
-            return _fit_request(trial, root, "none", warnings)
+            built = _fit_request(trial, root, "none", warnings)
+            if not trial.trajectory_optional or built.request.ByteSize() <= REQUEST_LIMIT_BYTES:
+                return built
+            problem = "trajectory is too large for one trace, also in its smallest form"
         except Exception as exc:  # noqa: BLE001  the agent wrote it, it must not stop the job
             problem = f"trajectory could not be converted ({type(exc).__name__})"
     warning = f"{problem}: minimal trace carries the trial's recorded usage"
@@ -492,6 +512,27 @@ def _fit_request(trial: Trial, root: Node, case: str, warnings: list[str]) -> Bu
         ):
             break
     return built
+
+
+def _set_aside_discarded(
+    discarded: list[Span], spans: list[Span], trial_cost: float | None
+) -> None:
+    """Keep discarded branches out of the counted usage when the trial cost has no room for them.
+
+    Agents differ in whether the recorded cost includes work they threw away. All branches are
+    counted or none, so the result does not depend on their order.
+    """
+    total = sum(_get(s, COST) or 0.0 for s in spans)
+    if trial_cost is None or total <= trial_cost + COST_TOLERANCE:
+        return
+    for s in discarded:
+        for key in (*TOKEN_KEYS, TOK_CACHE_WRITE_1H, TOK_REASONING, COST):
+            if (value := _remove(s, key)) is not None:
+                _set(s, "harbor.discarded." + key.removeprefix("llm."), value)
+        if _get(s, KIND) == "LLM":  # without zeros TraceRoot would estimate tokens and a price
+            _set(s, TOK_PROMPT, 0)
+            _set(s, TOK_COMPLETION, 0)
+            _set(s, COST, 0.0)
 
 
 def _build(
@@ -543,6 +584,9 @@ def _build(
             "reported total prompt tokens exceed what the model calls report; the difference is "
             "kept in harbor.* metadata only"
         )
+    _set_aside_discarded(
+        [s for s, p in zip(spans, planned, strict=True) if p.discarded], spans, trial.cost_usd
+    )
     # Usage that only Harbor's result recorded goes on the root, as in the minimal trace.
     recorded = {
         TOK_PROMPT: trial.n_input_tokens,

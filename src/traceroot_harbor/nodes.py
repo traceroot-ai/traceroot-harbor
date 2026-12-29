@@ -69,6 +69,7 @@ class Node:
     attrs: dict[str, Any] = field(default_factory=dict)
     text_attrs: dict[str, str] = field(default_factory=dict)  # content the size limit applies to
     children: list[Node] = field(default_factory=list)
+    discarded: bool = False  # a branch the agent threw away. Applies to everything below it
 
 
 def span_id(seed: str) -> bytes:
