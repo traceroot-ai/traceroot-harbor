@@ -347,7 +347,7 @@ class _Reader:
         )
         return ""
 
-    def summarized(self, message: Message | None) -> Message | None:
+    def mark_summary(self, message: Message | None) -> Message | None:
         if message:
             self._summaries.add(id(message))
         return message
@@ -560,7 +560,7 @@ class _RunReader:
 
     def _compact(self, compaction: dict[str, Any], text: str) -> Message | None:
         history, boundary = self._history, compaction.get("boundary")
-        summarized = self._reader.summarized
+        mark = self._reader.mark_summary
         summary = _summary(compaction) or text
         first, last = _int(compaction.get("step_id_start")), _int(compaction.get("step_id_end"))
         if not self._reader.may_copy(history.context().length + len(self._seen.messages)):
@@ -574,9 +574,9 @@ class _RunReader:
                 if (first or 0) <= step_id and (last is None or step_id <= last)
                 for message in messages
             ]
-            return summarized(history.compact(kept, dropped))
+            return mark(history.compact(kept, dropped))
         if boundary == "replace":
-            return summarized(history.compact(summary))
+            return mark(history.compact(summary))
         if boundary == "truncate":
             return history.note("an unknown part of the earlier context was trimmed here")
         if boundary != "append":
