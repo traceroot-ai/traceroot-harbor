@@ -3,7 +3,15 @@ from __future__ import annotations
 import pytest
 
 from traceroot_harbor.jobdir import read_job
-from traceroot_harbor.spans import COST, KIND, TOK_COMPLETION, TOK_PROMPT, _get, build_trace
+from traceroot_harbor.spans import (
+    COST,
+    KIND,
+    TOK_CACHE,
+    TOK_COMPLETION,
+    TOK_PROMPT,
+    _get,
+    build_trace,
+)
 
 from .conftest import traj, write_job
 
@@ -157,3 +165,26 @@ def test_prompt_tokens_that_no_model_call_reports_are_named_in_a_warning(tmp_pat
     assert [w.startswith("reported total prompt tokens exceed") for w in built.warnings] == (
         [True] if warned else []
     )
+
+
+@pytest.mark.parametrize(
+    ("trial_cost", "step_costs", "root_cost"),
+    [(0.3, [None, None], 0.3), (None, [None, None], None), (0.3, [0.1, 0.2], 0), (None, [0.3], 0)],
+)
+def test_usage_that_only_the_result_recorded_goes_on_the_root(
+    tmp_path, trial_cost, step_costs, root_cost
+):
+    trajectory = traj(step_costs, total=0.3 if step_costs[0] else None, tokens=False)
+    del trajectory["agent"]["model_name"]
+    for key in ("total_prompt_tokens", "total_completion_tokens"):
+        del trajectory["final_metrics"][key]
+    trial = _trial(tmp_path, {"task": "a", "cost": 0.3, "traj": trajectory})
+    trial.cost_usd = trial_cost
+    built = build_trace(trial)
+    root, *calls = _spans(built)
+    assert [_get(root, k) for k in (TOK_PROMPT, TOK_COMPLETION, TOK_CACHE)] == [100, 10, 20]
+    # The platform drops tokens without a model and on aggregates, and prices them without a cost.
+    assert _get(root, "llm.model_name") == "m" and _get(root, "gen_ai.operation.name") is None
+    assert _get(root, COST) == root_cost
+    assert {(_get(s, TOK_PROMPT), _get(s, TOK_COMPLETION)) for s in calls} == {(0, 0)}
+    assert sum(_counted(built)) == pytest.approx(0 if root_cost is None else 0.3)

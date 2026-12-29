@@ -21,6 +21,7 @@ from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Sp
 from .atif_v1 import read_trajectory
 from .history import (
     CONTENT_CAPS,
+    FLOORS,
     HISTORY_CAPS,
     MODEL_FLOOR,
     TOOL_FLOOR,
@@ -30,7 +31,7 @@ from .history import (
     size,
 )
 from .ids import trace_id_hex
-from .jobdir import Trial
+from .jobdir import Trial, count_not_embedded
 from .nodes import Node, span_id
 
 COST = "llm.cost.total"
@@ -45,7 +46,8 @@ KIND = "openinference.span.kind"
 OP = "gen_ai.operation.name"
 TOKEN_KEYS = (TOK_PROMPT, TOK_COMPLETION, TOK_TOTAL, TOK_CACHE, TOK_CACHE_WRITE)
 COST_TOLERANCE = 1e-7
-TARGET_REQUEST_BYTES = 15 * 1024 * 1024  # headroom under the 16 MiB request limit
+REQUEST_LIMIT_BYTES = 16 * 1024 * 1024  # the import refuses a job with a larger trace
+TARGET_REQUEST_BYTES = 15 * 1024 * 1024
 _MAX_ATTR_CHARS = 10240
 # Harbor's verifier exceptions whose names do not contain "verifier" (harbor/verifier/verifier.py).
 _VERIFIER_EXCEPTION_TYPES = frozenset(
@@ -289,7 +291,7 @@ def _fallback(trial: Trial) -> Node:
 def _read(trial: Trial) -> tuple[Node, list[str]]:
     """The trial's trajectories as one tree. Step trajectories share one trial root."""
     if trial.step_trajectories:
-        root, unreferenced = _trial_node(trial), 0
+        root, unreferenced = _trial_node(trial), trial.ignored_step_files
         for index, name, trajectory in trial.step_trajectories:
             node, count = read_trajectory(trajectory, f"{trial.uuid}:step:{index}")
             node.name = name
@@ -297,14 +299,10 @@ def _read(trial: Trial) -> tuple[Node, list[str]]:
             root.children.append(node)
             unreferenced += count
     else:
-        trajectory = trial.trajectory or {}
-        ignored = 0
-        if trial.subagent_trajectories:
-            if embedded := trajectory.get("subagent_trajectories"):
-                siblings = trial.subagent_trajectories
-                ignored = sum(s not in embedded for s in siblings)
-            else:
-                trajectory = {**trajectory, "subagent_trajectories": trial.subagent_trajectories}
+        trajectory, siblings = trial.trajectory or {}, trial.subagent_trajectories
+        ignored = count_not_embedded(trajectory, siblings)
+        if siblings and not trajectory.get("subagent_trajectories"):
+            trajectory = {**trajectory, "subagent_trajectories": siblings}
         root, unreferenced = read_trajectory(trajectory, trial.uuid)
         unreferenced += ignored
     warning = (
@@ -369,7 +367,7 @@ def _contents(node: Node, parent: Node | None, nested: bool) -> list[_Content]:
     for key, text in node.text_attrs.items():
         if key.startswith("llm.tools."):
             attr_floor = TOOL_FLOOR
-        elif key == "llm.reasoning" or (key == "metadata.reasoning_content" and not nested):
+        elif key == "llm.reasoning":
             attr_floor = MODEL_FLOOR
         else:
             attr_floor = 0
@@ -417,7 +415,8 @@ def _levels(planned: list[_Planned]) -> Iterator[tuple[Level, InputWriter]]:
             writer = InputWriter(level, full)
             if fits(level, writer):
                 yield level, writer
-    yield Level(floor=True), InputWriter(Level(floor=True))
+    for divisor in FLOORS:
+        yield Level(floor=divisor), InputWriter(Level(floor=divisor))
 
 
 def _span(planned: _Planned, trace_id: bytes, level: Level, writer: InputWriter) -> Span:
@@ -487,9 +486,12 @@ def _fit_request(trial: Trial, root: Node, case: str, warnings: list[str]) -> Bu
     for level, writer in _levels(planned):
         notes = [*warnings, level.warning] if level.warning else list(warnings)
         built = _build(trial, planned, level, writer, case, notes)
-        if built.request.ByteSize() <= TARGET_REQUEST_BYTES:
+        # The floors may use the headroom up to the limit, or a trial that fit could be cut more.
+        if built.request.ByteSize() <= (
+            REQUEST_LIMIT_BYTES if level.floor else TARGET_REQUEST_BYTES
+        ):
             break
-    return built  # the smallest form may use the headroom up to the request limit
+    return built
 
 
 def _build(
@@ -541,13 +543,31 @@ def _build(
             "reported total prompt tokens exceed what the model calls report; the difference is "
             "kept in harbor.* metadata only"
         )
+    # Usage that only Harbor's result recorded goes on the root, as in the minimal trace.
+    recorded = {
+        TOK_PROMPT: trial.n_input_tokens,
+        TOK_COMPLETION: trial.n_output_tokens,
+        TOK_CACHE: trial.n_cache_tokens,
+    }
+    if from_result := (
+        any(recorded.values()) and not any(_get(s, k) for s in spans for k in TOKEN_KEYS)
+    ):
+        for key, count in recorded.items():
+            if count is not None:
+                _set(root, key, count)
+        if not _get(root, "llm.model_name"):  # TraceRoot ignores tokens without a model
+            named = (_get(s, "llm.model_name") for s in spans)
+            if model := trial.model or next(filter(None, named), None):
+                _set(root, "llm.model_name", model)
+        _remove(root, OP)  # sole token carrier: must not be treated as an aggregate
     # TraceRoot estimates tokens from the text of a model call that reports none. The input is
     # the whole conversation, so that would invent millions: send zeros instead.
     for s in spans:
         if _get(s, KIND) == "LLM" and _get(s, TOK_PROMPT) is _get(s, TOK_COMPLETION) is None:
             _add(s, TOK_PROMPT, 0)
             _add(s, TOK_COMPLETION, 0)
-            _add(s, "harbor.usage_reported", False)
+            if not level.floor:
+                _add(s, "harbor.usage_reported", False)
     # 2. Make the trial's recorded cost appear exactly once.
     counted = [c for c in (_get(s, COST) for s in spans) if isinstance(c, (int, float))]
     s_total = float(sum(counted)) if counted else None
@@ -586,6 +606,9 @@ def _build(
             )
     else:
         case = "none" if case != "fallback" else "fallback"
+    # Other spans carry the cost, so the recorded tokens must not add a list price to it.
+    if from_result and s_total is not None and _get(root, COST) is None:
+        _set(root, COST, 0.0)
     # The trial cost is the authority. An LLM span with no reported cost would otherwise get a
     # list price derived from its tokens on top of it, so pin those to an explicit zero.
     if t_total is not None:

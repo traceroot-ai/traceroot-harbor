@@ -88,6 +88,7 @@ MODEL_FLOOR = 10_237
 TOOL_FLOOR = 2_045
 _MIN_STRING = 64
 _NOTE_ROOM = 160  # bytes reserved for the note that counts left-out messages
+_PINNED_FLOOR = 16_384  # the history cap never cuts a system prompt or summary below this
 
 
 @dataclass(frozen=True)
@@ -96,12 +97,12 @@ class Level:
 
     history: int | None = None  # bytes of history per model call
     content: int | None = None  # bytes of one message, tool result or other content
-    floor: bool = False
+    floor: int = 0  # 0 for a larger level, else what the floors are divided by
 
     def cap(self, floor: int) -> int | None:
-        """The byte limit of a content attribute that is never cut below ``floor``."""
+        """The byte limit of a content attribute with this floor."""
         if self.floor:
-            return floor
+            return floor // self.floor
         return None if self.content is None else max(self.content, floor)
 
     @property
@@ -110,7 +111,7 @@ class Level:
             return (
                 "trace shortened to its smallest form to fit the upload limit: model inputs hold "
                 "only the current turn's user and system messages, model content is cut at "
-                f"{MODEL_FLOOR} bytes and tool content at {TOOL_FLOOR}"
+                f"{self.cap(MODEL_FLOOR)} bytes and tool content at {self.cap(TOOL_FLOOR)}"
             )
         parts = []
         if self.history is not None:
@@ -122,19 +123,23 @@ class Level:
 
 HISTORY_CAPS = [2**n for n in range(22, 9, -1)]  # 4 MiB down to 1 KiB
 CONTENT_CAPS = [2**n for n in range(23, 11, -1)]  # 8 MiB down to 4 KiB
+# Smaller floors are only for a trace that would otherwise be refused and stop the whole job.
+FLOORS = [2**n for n in range(6)]
 
 
 def size(text: str) -> int:
     return len(text) if text.isascii() else len(text.encode("utf-8", "replace"))
 
 
-# Only media that cannot be anything else: a data URI, or a long base64 value under the "data" key
-# of an image block. Agents also save such blocks as JSON text, with quotes escaped once or more.
+# Only media that cannot be anything else: a data URI, or a long base64 value under the "data"
+# or "base64" key of an image block. Agents also save such blocks as JSON text, with quotes escaped once or more.
 # Every repeat is possessive and ends at a character it cannot match, so matching is linear.
 _DATA_URI = re.compile(
     r"data:([\w.+-]++/[\w.+-]++)(?:;[\w.+-]++=[\w.+-]++)*+;base64,([\w+/=-]++)", re.ASCII
 )
-_DATA_VALUE = re.compile(r'("data\\*+"\s*+:\s*+\\*+")([\w+/=-]{1024,}+)(?=\\*+")', re.ASCII)
+_DATA_VALUE = re.compile(
+    r'("(?:data|base64)\\*+"\s*+:\s*+\\*+")([\w+/=-]{1024,}+)(?=\\*+")', re.ASCII
+)
 
 
 def strip_media(text: str) -> str:
@@ -160,25 +165,63 @@ def shorten_json(text: str, cap: int) -> str:
     if size(text) <= cap:
         return text
     try:
-        value = json.loads(text) if text[:1] in ("{", "[") else None
+        if text[:1] in ("{", "["):
+            return _fit(json.loads(text), cap, text)
     except (ValueError, RecursionError):
-        value = None
-    return shorten(text, cap) if value is None else _fit(value, cap)
+        pass
+    return shorten(text, cap)
 
 
 def _dump(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False)
 
 
-def _fit(value: Any, cap: int) -> str:
-    text = _dump(value)
-    # A value of many small entries cannot shrink by its strings. Send it as one cut string.
-    for candidate in (value, text):
+def _fit(value: Any, cap: int, original: str | None = None) -> str:
+    """JSON text of ``value`` in at most ``cap`` bytes, with long strings cut."""
+    strings: list[str] = []
+    if _smallest_size(value, cap, strings) <= cap:
+        text = _dump(value)
+        total = size(text)
+        # Pick the limit by arithmetic, so that a large value is not cut again for every limit.
+        lengths = [(size(s), size(_dump(s))) for s in strings] if total > cap else []
         limit = cap
-        while size(text) > cap and limit >= _MIN_STRING:
-            text = _dump(_shorten_strings(candidate, limit))
+        while total > cap and limit >= _MIN_STRING:
+            saved = sum(dumped - limit * dumped // raw for raw, dumped in lengths if raw > limit)
+            if total - saved <= cap:
+                text = _dump(_shorten_strings(value, limit))
+                if size(text) <= cap:
+                    return text
             limit //= 2
-    return text
+        if total <= cap:
+            return text
+    # Many small entries cannot shrink by their strings. Send them as one cut string.
+    text = _dump(value) if original is None else original
+    limit = cap
+    while size(cut := _dump(shorten(text, limit))) > cap and limit >= _MIN_STRING:
+        limit //= 2
+    return cut
+
+
+def _smallest_size(value: Any, cap: int, strings: list[str]) -> int:
+    """About the bytes left when every string is cut to the minimum. Stops once over ``cap``,
+    so a value of many small entries is recognized early. Collects the strings worth cutting."""
+    total = 0
+    stack = [value]
+    while stack and total <= cap:
+        item = stack.pop()
+        if isinstance(item, str):
+            total += min(len(item), _MIN_STRING) + 2
+            if len(item) > _MIN_STRING // 4:  # may be longer in bytes
+                strings.append(item)
+        elif isinstance(item, list):
+            total += 2 * max(1, len(item))
+            stack.extend(item)
+        elif isinstance(item, dict):
+            total += sum(len(k) + 6 for k in item) or 2
+            stack.extend(item.values())
+        else:
+            total += len(repr(item))
+    return total
 
 
 def _shorten_strings(value: Any, limit: int) -> Any:
@@ -273,9 +316,10 @@ class InputWriter:
         known = self._texts.get(id(message))
         if known is None:
             cap = self._level.content
-            if self._level.history is not None and not message.pinned:
+            if (history := self._level.history) is not None:
                 # One message must not use up the whole cap. It is complete on its own span.
-                cap = min(self._level.history // 2, cap or self._level.history)
+                share = max(history, _PINNED_FLOOR) if message.pinned else history // 2
+                cap = min(share, cap or share)
             known = self._full._message(message) if self._full else None
             if known is None or (cap is not None and known[1] > cap):
                 text = _message_text(message, cap)
@@ -286,17 +330,19 @@ class InputWriter:
     def _turn_text(self, context: Context) -> str:
         key = id(context.turn), context.turn_length
         if key not in self._turns:
-            self._turns[key] = self._fit_turn(context.turn[: context.turn_length])
+            cap = MODEL_FLOOR // self._level.floor
+            self._turns[key] = self._fit_turn(context.turn[: context.turn_length], cap)
         return self._turns[key]
 
     @staticmethod
-    def _fit_turn(turn: list[Message]) -> str:
-        """The turn's first message and the newest others, in at most ``MODEL_FLOOR`` bytes."""
+    def _fit_turn(turn: list[Message], cap: int) -> str:
+        """The turn's first message and the newest others, in at most ``cap`` bytes."""
         newest = 256  # more messages than that never fit
-        while True:
+        while newest > 1:
             if len(turn) > newest:
                 turn = turn[:1] + turn[1 - newest :]
-            text = _fit([{"role": m.role, "content": m.content} for m in turn], MODEL_FLOOR)
+            text = _fit([{"role": m.role, "content": m.content} for m in turn], cap)
             if text.startswith("["):
                 return text
             newest //= 2
+        return "[]"

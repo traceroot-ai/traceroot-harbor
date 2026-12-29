@@ -225,7 +225,8 @@ class _Reader:
             for c in _calls(step)
             if source == "agent"
         ]
-        if source in ("user", "system", "agent") and (text or calls):
+        # An empty user message still starts a turn.
+        if source == "user" or (source in ("system", "agent") and (text or calls)):
             role = "assistant" if source == "agent" else source
             self._history.add(Message(role, text, calls), in_turn=in_turn)
         self._call_names.update((c["id"], c["name"]) for c in calls)

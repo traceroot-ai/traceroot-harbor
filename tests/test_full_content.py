@@ -10,11 +10,12 @@ import pytest
 from harbor_atif2otel.convert import convert_trajectory
 
 from traceroot_harbor import spans as spans_module
-from traceroot_harbor.history import History, InputWriter, Level, strip_media
+from traceroot_harbor.history import History, InputWriter, Level, shorten_json, strip_media
 from traceroot_harbor.jobdir import read_job
 from traceroot_harbor.nodes import Message
 from traceroot_harbor.spans import COST, KIND, TOK_CACHE, TOK_COMPLETION, TOK_PROMPT, _get
 from traceroot_harbor.spans import build_trace as build
+from traceroot_harbor.upload import MAX_TRACE_REQUEST_BYTES
 
 from .conftest import write_job
 
@@ -22,7 +23,10 @@ COPIED = {"is_copied_context": True}
 
 
 def _steps(*steps):
-    return [{"timestamp": f"2026-01-01T00:00:{i:02d}Z", **s} for i, s in enumerate(steps)]
+    return [
+        {"timestamp": f"2026-01-01T00:{i // 60:02d}:{i % 60:02d}Z", **s}
+        for i, s in enumerate(steps)
+    ]
 
 
 def _agent(message, *calls, results=None, **extra):
@@ -288,6 +292,10 @@ def test_structure_matches_earlier_releases_and_smallest_form_is_not_larger(
     if target == 0:
         assert "smallest form" in built.warnings[0]
         reasoning = ("llm.reasoning", "metadata.reasoning_content")
+        nested: set[bytes] = set()
+        for s in old:
+            if s.parent_span_id in nested or kinds.get(s.parent_span_id) == "TOOL":
+                nested.add(s.span_id)
         for was, now in zip(old, new, strict=True):
             for attribute in now.attributes:
                 key, value = attribute.key, attribute.value.string_value
@@ -296,8 +304,8 @@ def test_structure_matches_earlier_releases_and_smallest_form_is_not_larger(
                 if key.endswith(".value") or key in reasoning or key.startswith("llm.tools."):
                     # Earlier releases also listed the tool calls of the main agent.
                     limit = len((_get(was, key) or "").encode())
-                    if key == "output.value" and kinds[was.span_id] == "LLM" and not limit:
-                        limit = 10_240 if value.startswith('[{"tool"') else 0
+                    if value.startswith('[{"tool"') and was.span_id not in nested:
+                        limit = 10_240
                     assert len(value.encode()) <= limit, (now.name, key)
         for messages in _inputs(built):
             assert {m["role"] for m in messages} <= {"user", "system"}
@@ -306,7 +314,8 @@ def test_structure_matches_earlier_releases_and_smallest_form_is_not_larger(
 def test_inline_media_becomes_a_placeholder_wherever_it_is_nested(tmp_path):
     media = "iVBORw0K" * 500
     block = json.dumps({"type": "image", "source": {"type": "base64", "data": media}})
-    saved = f"{block}\n[metadata] {json.dumps({'raw': block, 'again': json.dumps([block])})}"
+    again = {"file": {"base64": media}, "raw": json.dumps([block])}
+    saved = f"{block}\n[metadata] {json.dumps(again)}"
     kept = json.dumps({"cert": media, "data": "aGVsbG8=", "note": "data:image/png is a prefix"})
     uri = f"<img src='data:image/svg+xml;charset=utf-8;base64,{media}'> end"
     arguments = {"file": {"data": media}, "text": block, "cert": media}
@@ -409,16 +418,60 @@ def test_a_single_huge_content_keeps_its_start_and_end(tmp_path):
         assert text.startswith("first ") and text.endswith(" last") and "[shortened from" in text
 
 
-def test_a_trial_near_the_request_limit_still_fits(tmp_path):
-    trajectory = _trajectory(_said("user", "u" * 20_000))
-    step = _agent("m" * 20_000, ("c", {}, "t" * 5000))
-    trajectory["steps"] += [step] * 725
-    trial = _trial(tmp_path, trajectory)
-    old = convert_trajectory(trial.trajectory, trace_seed="u").ByteSize()
-    limit = 16 * 1024 * 1024
-    assert 0.98 * limit < old < limit
+NO_USAGE = {"metrics": {}}
+
+
+@pytest.mark.parametrize(
+    ("steps", "slack"),
+    [
+        ([_said("user", "u" * 20_000), *[_agent("m" * 20_000, ("c", {}, "t" * 5000))] * 60], 1.02),
+        ([_said("user", "go"), *[_agent("x" * 2000, **NO_USAGE)] * 300], 1.02),
+        ([_said("user", "p" * 20_000), _agent("a"), _said("user", ""), *[_agent("b")] * 300], 1.02),
+        # A reused id used to show the last, short result everywhere. Now each call has its own.
+        ([*[_agent("b", ("c", {}, "r" * 3000))] * 300, _agent("b", ("c", {}, "short"))], 1.5),
+    ],
+    ids=["long contents", "no usage", "empty user message", "reused call id"],
+)
+def test_what_fit_the_limit_before_still_fits(tmp_path, monkeypatch, steps, slack):
+    trial = _trial(tmp_path, _trajectory(*steps))
+    old = convert_trajectory(copy.deepcopy(trial.trajectory), trace_seed="u")
+    limit = int(old.ByteSize() * slack)
+    assert spans_module.REQUEST_LIMIT_BYTES == MAX_TRACE_REQUEST_BYTES
+    monkeypatch.setattr(spans_module, "REQUEST_LIMIT_BYTES", limit)
+    monkeypatch.setattr(spans_module, "TARGET_REQUEST_BYTES", limit * 15 // 16)
     built = build(trial)
     assert built.request.ByteSize() <= limit and built.cost_case != "fallback"
+    assert ["trace shortened" in w for w in built.warnings] == [True]
+
+
+def test_a_long_system_prompt_does_not_cost_tool_results(tmp_path, monkeypatch):
+    monkeypatch.setattr(spans_module, "TARGET_REQUEST_BYTES", 2_000_000)
+    calls = [_agent("x", (f"c{i}", {}, "r" * (40_000 if i < 3 else 10))) for i in range(60)]
+    built = build(_trial(tmp_path, _trajectory(_said("system", "s" * 40_000), *calls)))
+    assert [len(_get(s, "output.value")) for s in _of(built, "TOOL")][:4] == [40_000] * 3 + [10]
+    prompts = {len(m[0]["content"]) for m in _inputs(built)}
+    assert prompts == {16_384}
+
+
+def test_the_newest_message_stays_even_when_it_is_over_the_cap():
+    history = History()
+    history.add(Message("user", "go"))
+    history.add(Message("tool", "\x01" * 5000))  # escaping makes it six times longer
+    note, newest = json.loads(InputWriter(Level(history=1024)).text(history.context()))
+    assert note["role"] == "note" and newest["role"] == "tool"
+
+
+@pytest.mark.parametrize(
+    "value",
+    [list(range(300_000)), [{"path": f"/a/{i}", "line": i} for i in range(60_000)]],
+)
+def test_json_of_many_small_entries_is_cut_quickly(value):
+    text = json.dumps(value)
+    started = time.perf_counter()
+    for _ in range(10):
+        cut = shorten_json(text, 4096)
+    assert time.perf_counter() - started < 4
+    assert len(cut) <= 4096 and "shortened from" in json.loads(cut)
 
 
 @pytest.mark.parametrize(
@@ -476,12 +529,15 @@ def test_each_step_of_a_multistep_trial_has_its_own_history(tmp_path):
     old = []
     for i, name in enumerate(("one", "two"), start=1):
         trajectory = _trajectory(_said("user", name), _agent("r", ("c", {}, "x" * 5000)))
+        trajectory["subagent_trajectories"] = [_trajectory(trajectory_id="unreferenced")]
         agent_dir = job / "a__0" / "steps" / name / "agent"
         agent_dir.mkdir(parents=True)
         (agent_dir / "trajectory.json").write_text(json.dumps(trajectory))
+        (agent_dir / "trajectory.cont-1.json").write_text(json.dumps(_trajectory(_agent("more"))))
         converted = convert_trajectory(trajectory, trace_seed=f"u:step:{i}")
         old += [s.span_id for ss in converted.scope_spans for s in ss.spans]
     built = build(read_job(job).trials[0])
+    assert [w[:23] for w in built.warnings] == ["4 recorded trajectories"]
     root, *rest = _spans(built)
     assert [s.span_id for s in rest] == old
     assert [s.name for s in rest if s.parent_span_id == root.span_id] == ["one", "two"]

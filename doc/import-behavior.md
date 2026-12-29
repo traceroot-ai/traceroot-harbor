@@ -26,7 +26,8 @@ If the steps exceed the recorded trial cost, verification reports `cost_conflict
 A trial without a trajectory still gets a minimal trace. If the model name is missing, token
 counts remain available in the result's candidate output but the trace has no token columns.
 A model call without reported usage is sent with zero tokens and `harbor.usage_reported = false`,
-so TraceRoot does not estimate tokens from the conversation text.
+so TraceRoot does not estimate tokens from the conversation text. When no span reports tokens but
+Harbor's trial result does, the root span carries the recorded counts.
 If a trajectory reports more prompt tokens in total than its model calls do, the import warns. The
 difference is kept in the `harbor.*` metadata of the agent span and is not counted.
 
@@ -43,15 +44,16 @@ difference is kept in the `harbor.*` metadata of the agent span and is not count
   are uploaded in full when the trace fits the size limit below. Earlier releases cut tool content
   at 2 KB and model content at 10 KB, so more of the recorded tool output now leaves your machine.
   Images and audio appear as a short placeholder, also when they are base64 inside text: `data:`
-  URIs and values of 1,024 or more characters under a JSON `data` key. Other base64 stays. Results
-  that Harbor did not link to a tool call are kept as `harbor.unlinked_tool_output` on the
-  model-call span, or on the first tool span when the step made no model call.
+  URIs and values of 1,024 or more characters under a JSON `data` or `base64` key. Other base64
+  stays. Results that Harbor did not link to a tool call are kept as `harbor.unlinked_tool_output`
+  on the model-call span, or on the first tool span when the step made no model call.
 - **Model inputs.** Each model call shows the conversation so far: system, user, and assistant
   messages, tool calls, and tool results. The importer rebuilds this from the saved trajectory, so
   it is not a copy of the request the agent sent. After a compaction that replaces the context,
-  inputs start again from the system prompt and the summary, or a note when none was recorded. ATIF v1 does not mention the system
-  prompt there. The importer keeps it because agents send it with every call. ATIF v1 also does
-  not say what a `truncate` removed, so the history stays and a note marks the spot.
+  inputs start again from the system prompt and the summary, or a note when none was recorded. ATIF
+  v1 does not mention the system prompt there. The importer keeps it because agents send it with
+  every call. ATIF v1 also does not say what a `truncate` removed, so the history stays and a note
+  marks the spot.
 - **Trajectories that are not read.** Continuation files (`trajectory.cont-N.json`), summarization
   files, and other subagent files that no tool result references are left out with a warning.
   Their recorded cost stays in the trial total.
@@ -90,11 +92,13 @@ difference is kept in the `harbor.*` metadata of the agent span and is not count
   aims for 15 MiB and shortens a larger trace, with one warning that says how:
   1. Each model input keeps the system prompt, the latest compaction summary, and the newest
      messages. The cap per input halves from 4 MiB down to 1 KiB. A message over half the cap is
-     cut in that input only. A note counts the messages left out.
+     cut in that input only. A note counts the messages left out. The system prompt and the
+     summary are cut in the inputs too, but never below 16 KiB each.
   2. Single contents are cut in the middle, at 8 MiB halving down to 4 KiB, or 10 KB for model
      content. The start and end stay.
   3. Model inputs hold only the current turn's user and system messages, in 10 KB. Model content
      is cut at 10 KB and tool content at 2 KB, the limits of earlier releases.
+  4. Only if that is still over 16 MiB, the limits of step 3 halve, down to 1/32.
 
   Because history repeats in every model call, a run of about 100 calls can already reach step 1.
   If the last form is still over 16 MiB, use `--no-traces` to import results alone.
