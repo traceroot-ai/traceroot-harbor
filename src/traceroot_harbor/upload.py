@@ -212,6 +212,17 @@ def _already_visible(client: Client, built: BuiltTrace) -> bool:
     return trace is not None and trace_summary(trace)["span_count"] >= built.span_count
 
 
+def _is_outdated(client: Client, built: BuiltTrace, posted_spans: Any) -> bool:
+    """Whether an earlier release posted this trace with fewer spans, and that post has arrived.
+
+    An unreadable trace may still be in flight, so it is never sent again.
+    """
+    if posted_spans == built.span_count:
+        return False
+    trace = client.get_trace(built.trace_id)
+    return trace is not None and trace_summary(trace)["span_count"] < built.span_count
+
+
 def import_job(
     job: Job,
     plan: JobPlan,
@@ -336,12 +347,14 @@ def _import_locked(
                 pr.cost_cases[b.cost_case] = pr.cost_cases.get(b.cost_case, 0) + 1
                 trial_state = st["trials"][tp.trial.uuid]
                 if trial_state.get("trace_posted") and b.trace_id != retry_unconfirmed_trace:
-                    continue
-                if _already_visible(client, b):
+                    if not _is_outdated(client, b, trial_state.get("trace_spans")):
+                        continue
+                elif _already_visible(client, b):
                     continue
                 payload = b.request.SerializeToString()
                 # Persist before sending. Resume can poll for this trace even if the reply is lost.
                 trial_state["trace_posted"] = True
+                trial_state["trace_spans"] = b.span_count
                 state.save()
                 try:
                     client.post_traces(payload)
@@ -350,6 +363,7 @@ def _import_locked(
                     rejected = 400 <= exc.status < 500 and exc.status not in (408, 499)
                     if exc.request_not_sent or rejected:
                         trial_state.pop("trace_posted", None)
+                        trial_state.pop("trace_spans", None)
                         state.save()
                         if exc.status == 413:
                             raise ImportLimitError(
