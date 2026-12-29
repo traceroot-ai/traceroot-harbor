@@ -25,6 +25,8 @@ available and puts a total-only cost on the root span. A short breakdown gets a 
 If the steps exceed the recorded trial cost, verification reports `cost_conflict`.
 A trial without a trajectory still gets a minimal trace. If the model name is missing, token
 counts remain available in the result's candidate output but the trace has no token columns.
+A model call without reported usage is sent with zero tokens and `harbor.usage_reported = false`,
+so TraceRoot does not estimate tokens from the conversation text.
 
 ## Traces and trial metadata
 
@@ -34,6 +36,23 @@ counts remain available in the result's candidate output but the trace has no to
   `verifier/test-stderr.txt` files are summarized into score explanations and candidate output.
 - **LLM and tool spans.** ATIF trajectory steps are nested so tool calls appear under the
   preceding LLM step, preserving tool outputs, error states, reasoning, and cache/token metrics.
+  Subagent trajectories get the same treatment.
+- **Complete content.** Tool arguments and results, model output, reasoning, and tool definitions
+  are uploaded in full when the trace fits the size limit below. Earlier releases cut tool content
+  at 2 KB and model content at 10 KB, so more of the recorded tool output now leaves your machine.
+  Images and audio appear as a short placeholder. Results that Harbor did not link to a tool call
+  are on the model-call span as `harbor.unlinked_tool_output`.
+- **Model inputs.** Each model call shows the conversation so far: system, user, and assistant
+  messages, tool calls, and tool results. The importer rebuilds this from the saved trajectory, so
+  it is not a copy of the request the agent sent. After a compaction that replaces the context,
+  inputs start again from the system prompt and the summary. ATIF v1 does not mention the system
+  prompt there. The importer keeps it because agents send it with every call. ATIF v1 also does
+  not say what a `truncate` removed, so the history stays and a note marks the spot.
+- **Trajectories that are not read.** Continuation files (`trajectory.cont-N.json`), summarization
+  files, and other subagent files that no tool result references are left out with a warning.
+  Their recorded cost stays in the trial total.
+- **Malformed trajectories.** Fields with a wrong type are ignored. If a trajectory still cannot be
+  converted, that trial gets the minimal trace and a warning, and the other trials import normally.
 - **Environment and MCP names.** The root span metadata records `environment_type` and configured
   `mcp_servers` names (read from the trial config or `task.toml`). Server URLs, headers, and
   credentials are never uploaded.
@@ -63,8 +82,20 @@ counts remain available in the result's candidate output but the trace has no to
   completed-trial count are available and the count matches the readable trials, run metadata
   reports discarded spend as `job_retired_attempt_spend`. This total is shared across the job's
   runs. Do not add it across runs. Per-run `retired_attempt_spend` is unset for a multi-run job.
-- **Trace size.** A single trial trace must fit the default 16 MiB request limit.
-  For a larger trace, use `--no-traces` to import results alone.
+- **Trace size.** A single trial trace must fit the default 16 MiB request limit. The importer
+  aims for 15 MiB and shortens a larger trace, with one warning that says how:
+  1. Each model input keeps the system prompt, the latest compaction summary, and the newest
+     messages. The cap per input halves from 4 MiB down to 1 KiB. A message over half the cap is
+     cut in that input only. A note counts the messages left out.
+  2. Single contents are cut in the middle, at 8 MiB halving down to 4 KiB, or 10 KB for model
+     content. The start and end stay.
+  3. Model inputs hold only the current turn's user and system messages, in 10 KB. Model content
+     is cut at 10 KB and tool content at 2 KB, the limits of earlier releases.
+
+  Because history repeats in every model call, a run of about 100 calls can already reach step 1.
+  If the last form is still over 16 MiB, use `--no-traces` to import results alone.
+- **Jobs that are already imported.** They keep their shortened content. The importer does not send
+  a trace again. To get the complete content, import the job into a fresh project.
 - **Dataset size.** A version accepts at most 1,000 changes. The importer checks every partition's
   case count before writing. Deletions of stale cases also count and are checked at publication.
   The latest version reflects the last job imported into that dataset.
