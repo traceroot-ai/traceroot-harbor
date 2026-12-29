@@ -16,9 +16,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .atif_v1 import _count, _dict, _dicts, _json_text, _number, _str, _tool_error
-from .history import History
-from .jobdir import parse_time
+from .fields import (
+    as_count,
+    as_dict,
+    as_dicts,
+    as_number,
+    as_str,
+    json_text,
+    parse_time,
+    tool_arguments,
+    tool_error,
+)
+from .history import History, strip_media
 from .nodes import Context, Kind, Message, Node, Usage
 
 FILE_NAME = "trajectory.atif.jsonl"
@@ -119,8 +128,8 @@ def _record(line: bytes) -> dict[str, Any] | None:
 
 
 def _parse(records: Iterator[dict[str, Any] | None]) -> tuple[Document, Counter[str]]:
-    meta = _dict((next(records, None) or {}).get("meta"))
-    version, kind = _str(meta.get("schema_version")), _str(meta.get("document_type"))
+    meta = as_dict((next(records, None) or {}).get("meta"))
+    version, kind = as_str(meta.get("schema_version")), as_str(meta.get("document_type"))
     if not version.startswith("ATIF-v2.") or kind != "trajectories":
         raise ValueError("its first line is not the header of an ATIF v2 trajectories file")
     runs: dict[str, Run] = {}
@@ -130,7 +139,7 @@ def _parse(records: Iterator[dict[str, Any] | None]) -> tuple[Document, Counter[
         if record is None:
             problems["unreadable lines were skipped"] += 1
             continue
-        run_id, name = _str(record.get("trajectory_id")), record.get("type")
+        run_id, name = as_str(record.get("trajectory_id")), record.get("type")
         if name not in ("trajectory", "step"):
             continue  # sessions only repeat sums, and the spec asks readers to skip the rest
         body = record.get(name)
@@ -144,11 +153,11 @@ def _parse(records: Iterator[dict[str, Any] | None]) -> tuple[Document, Counter[
             problems["repeated trajectory records were skipped"] += 1
         else:
             declared.add(run_id)
-            run.record, run.session_id = body, _str(record.get("session_id"))
+            run.record, run.session_id = body, as_str(record.get("session_id"))
     if undeclared := len(runs) - len(declared):
         problems["trajectories have steps but no trajectory record"] = undeclared
     steps = [step for run in runs.values() for step in run.steps]
-    actions = [action for step in steps for action in _dicts(step.get("actions"))]
+    actions = [action for step in steps for action in as_dicts(step.get("actions"))]
     if not steps:
         raise ValueError("it has no readable steps")
     if len(runs) + len(steps) + len(actions) > MAX_RECORDS:
@@ -161,7 +170,7 @@ def _parents_first(runs: dict[str, Run], problems: Counter[str]) -> list[Run]:
     children: dict[str, list[Run]] = {}
     queue: deque[tuple[Run, int]] = deque()
     for run in runs.values():
-        parent = _str(run.record.get("parent_trajectory_id"))
+        parent = as_str(run.record.get("parent_trajectory_id"))
         if parent in runs:
             run.parent = parent
             children.setdefault(parent, []).append(run)
@@ -234,13 +243,13 @@ class _Reader:
         for run in document.runs:
             for step in run.steps:
                 if _is_merged(run, step):
-                    self._winners.setdefault(_str(step.get("original_trajectory_id")), run.id)
+                    self._winners.setdefault(as_str(step.get("original_trajectory_id")), run.id)
         # When every step is a copy from outside the file, the mark says nothing: read them all.
         self._all_copied = {
             run.id
             for run in document.runs
             if all(
-                (origin := _str(s.get("original_trajectory_id"))) and origin not in self._ids
+                (origin := as_str(s.get("original_trajectory_id"))) and origin not in self._ids
                 for s in run.steps
             )
         }
@@ -252,7 +261,7 @@ class _Reader:
             top = Node("AGENT", f"{self._seed}:root", _agent_name(roots[0]))
         for run in self._document.runs:
             parent = self._seen.get(run.parent or "")
-            model = _model(_dict(run.record.get("agent")))
+            model = _model(as_dict(run.record.get("agent")))
             model = model or (parent.model if parent else self._trial_model)
             node = self._run_node(run, model, is_top=top is None)
             seen = self._seen[run.id] = _Seen(node, model)
@@ -272,8 +281,8 @@ class _Reader:
         return top
 
     def _run_node(self, run: Run, model: str, is_top: bool) -> Node:
-        record, agent = run.record, _dict(run.record.get("agent"))
-        reason = _str(record.get("parent_reason"))[:40]
+        record, agent = run.record, as_dict(run.record.get("agent"))
+        reason = as_str(record.get("parent_reason"))[:40]
         name = _agent_name(run)
         if run.parent and reason and reason != "subagent":
             name = f"{reason}: {name}"
@@ -284,32 +293,32 @@ class _Reader:
         node.end = self.time(record.get("end_time"))
         node.attrs = {
             "agent.name": _agent_name(run),
-            "agent.version": _str(agent.get("version")) or None,
+            "agent.version": as_str(agent.get("version")) or None,
             "session.id": run.session_id or None,
             "trajectory.id": run.id,
             "atif.schema_version": self._document.schema_version,
             "llm.model_name": model or None,
-            "harbor.parent_trajectory_id": _str(record.get("parent_trajectory_id")) or None,
+            "harbor.parent_trajectory_id": as_str(record.get("parent_trajectory_id")) or None,
             "harbor.parent_reason": reason or None,
-            "harbor.trajectory_status": _str(record.get("status")) or None,
+            "harbor.trajectory_status": as_str(record.get("status")) or None,
             "harbor.modified_fields": _changes(agent) + _changes(record) or None,
         }
         if isinstance(record.get("error"), dict):
             node.error = _error_text(record["error"], "failed")
-        for i, tool in enumerate(_dicts(agent.get("tools"))):
-            node.text_attrs[f"llm.tools.{i}.tool.json_schema"] = _json_text(tool)
+        for i, tool in enumerate(as_dicts(agent.get("tools"))):
+            node.text_attrs[f"llm.tools.{i}.tool.json_schema"] = json_text(tool)
         # Totals of a native v2 run cover its own steps. Some v1 agents add their subagents, and
         # the upgrade to v2 copies such totals unchanged.
         node.own_usage = not _v1(record)
         if not any(self.is_copied(run, s) for s in run.steps):  # else the totals repeat other calls
-            node.usage = _usage(_dict(record.get("final_metrics")), "total_")
+            node.usage = _usage(as_dict(record.get("final_metrics")), "total_")
         return node
 
     def _place(self, run: Run, node: Node) -> None:
         """Put a run under the action that started it, or under its parent run."""
         parent = self._seen[run.parent or ""]
-        action = parent.tools.get(_str(run.record.get("parent_action_id")))
-        if action and _str(run.record.get("parent_reason")) not in DISCARDED:
+        action = parent.tools.get(as_str(run.record.get("parent_action_id")))
+        if action and as_str(run.record.get("parent_reason")) not in DISCARDED:
             action[0].children.append(node)
         else:
             parent.node.children.append(node)
@@ -353,7 +362,7 @@ class _Reader:
 
         A merged candidate whose own trajectory was left out is the only record of its calls.
         """
-        origin = _str(step.get("original_trajectory_id"))
+        origin = as_str(step.get("original_trajectory_id"))
         only_record = (
             origin not in self._ids
             and _is_merged(run, step)
@@ -391,7 +400,7 @@ class _RunReader:
 
     def read(self) -> None:
         reader, run, seen, root = self._reader, self._run, self._seen, self._root
-        prompt = _str(_dict(run.record.get("agent")).get("system_instructions"))
+        prompt = as_str(as_dict(run.record.get("agent")).get("system_instructions"))
         missing = reader.inherit(run, seen, self._history)
         if prompt and not self._history.context().length:
             self._history.add(Message("system", prompt))
@@ -411,7 +420,7 @@ class _RunReader:
                 self._remember(step, step_id, text, in_turn=False)
                 continue
             start = reader.time(step.get("start_time")) or clock
-            ends = [step, *_dicts(step.get("actions"))]
+            ends = [step, *as_dicts(step.get("actions"))]
             end = max(start, *(reader.time(s.get("end_time")) for s in ends))
             call_end = self._call_end(step, start) or end
             clock = end = max(end, call_end)
@@ -436,7 +445,7 @@ class _RunReader:
 
     def _call_end(self, step: dict[str, Any], start: int) -> int:
         """The end of the model call itself, 0 when unknown. The step also covers its tools."""
-        duration = _number(_dict(step.get("metrics")).get("duration_ms"))
+        duration = as_number(as_dict(step.get("metrics")).get("duration_ms"))
         if not start or duration is None or duration < 0:
             return 0
         return max(start, self._reader.clamp(start + int(min(duration, 1e12) * 1_000_000)))
@@ -454,17 +463,17 @@ class _RunReader:
         end: int,
         call_end: int,
     ) -> None:
-        source, metrics = step.get("source"), _dict(step.get("metrics"))
-        compaction = _dict(step.get("compaction"))
+        source, metrics = step.get("source"), as_dict(step.get("metrics"))
+        compaction = as_dict(step.get("compaction"))
         failure = None
         if isinstance(step.get("error"), dict) or step.get("stop_reason") == "errored":
-            failure = _error_text(_dict(step.get("error")), "errored")
+            failure = _error_text(as_dict(step.get("error")), "errored")
         if compaction or (failure and source != "agent"):
             name = "context-management" if compaction else "error"
             node = self._node("CHAIN", f"chain:{step_id}", name, start, end)
-            node.output, node.error = _str(compaction.get("summary")) or text, failure
+            node.output, node.error = _summary(compaction) or text, failure
             facts = {k: v for k, v in compaction.items() if k not in ("summary", "extensions")}
-            node.attrs["context_management.action"] = _json_text(facts) if facts else None
+            node.attrs["context_management.action"] = json_text(facts) if facts else None
             parent.children.append(node)
             parent = node
         # A file converted from v1 marks steps that ran tools without a model call.
@@ -476,13 +485,13 @@ class _RunReader:
             node.output, node.error, node.usage = text, failure, _usage(metrics)
             node.attrs = {
                 "llm.model_name": model or None,
-                "llm.stop_reason": _str(step.get("stop_reason")) or None,
+                "llm.stop_reason": as_str(step.get("stop_reason")) or None,
                 "metadata.aggregated_llm_calls": calls if (calls or 0) > 1 else None,
             }
             if reasoning := _reasoning(step):
                 node.text_attrs["llm.reasoning"] = reasoning
-            if citations := _dicts(step.get("citations")):
-                node.text_attrs["harbor.citations"] = _json_text(citations)
+            if citations := as_dicts(step.get("citations")):
+                node.text_attrs["harbor.citations"] = json_text(citations)
             parent.children.append(node)
             parent = node
         for i, action in enumerate(_actions(step)):
@@ -492,7 +501,7 @@ class _RunReader:
         start = self._reader.time(action.get("start_time")) or step_start
         end = max(start, self._reader.time(action.get("end_time")))
         node = self._node("TOOL", f"tool:{suffix}", _action_name(action), start, end)
-        node.input, node.output = _json_text(action.get("arguments") or {}), _output(action)
+        node.input, node.output = json_text(tool_arguments(action)), _output(action)
         node.error = _action_error(action, node.output)
         node.attrs = {
             "tool.name": node.name,
@@ -500,13 +509,13 @@ class _RunReader:
             "harbor.modified_fields": _changes(action) or None,
         }
         depth = 0
-        enclosing = self._seen.tools.get(_str(action.get("parent_action_id")))
+        enclosing = self._seen.tools.get(as_str(action.get("parent_action_id")))
         if enclosing and enclosing[1] < MAX_ACTION_DEPTH:
             parent, depth = enclosing[0], enclosing[1] + 1
         parent.children.append(node)
-        if action_id := _str(action.get("action_id")):
+        if action_id := as_str(action.get("action_id")):
             self._seen.tools.setdefault(action_id, (node, depth))
-        if metrics := _dict(action.get("metrics")):  # the tool called a model itself
+        if metrics := as_dict(action.get("metrics")):  # the tool called a model itself
             model = _model(action) or self._seen.model
             call = self._node("LLM", f"tool-llm:{suffix}", model or "llm", start, end)
             call.attrs["llm.model_name"] = model or None
@@ -521,7 +530,7 @@ class _RunReader:
     ) -> None:
         """Add what later model calls see of this step."""
         messages = self._seen.messages.setdefault(step_id, [])
-        if compaction := _dict(step.get("compaction")):
+        if compaction := as_dict(step.get("compaction")):
             if message := self._compact(compaction, text):
                 messages.append(message)
             return
@@ -529,13 +538,14 @@ class _RunReader:
         # ones, so neither is a call it made.
         actions = [a for a in _actions(step) if not a.get("parent_action_id")]
         calls = [
-            {"id": _str(a.get("action_id")), "name": _action_name(a), "arguments": arguments}
+            {"id": as_str(a.get("action_id")), "name": _action_name(a), "arguments": arguments}
             for a in actions
             if a.get("type") not in ("internal", "system", "policy")
-            for arguments in [a.get("arguments") or {}]
+            for arguments in [tool_arguments(a)]
         ]
         source = step.get("source")
-        if source in ("user", "system", "agent") and (text or calls):
+        # An empty user message still starts a turn.
+        if source == "user" or (source in ("system", "agent") and (text or calls)):
             role = "assistant" if source == "agent" else source
             messages.append(self._history.add(Message(role, text, calls), in_turn=in_turn))
         for action in actions:
@@ -543,7 +553,7 @@ class _RunReader:
                 message = Message(
                     "tool",
                     output,
-                    tool_call_id=_str(action.get("action_id")) or None,
+                    tool_call_id=as_str(action.get("action_id")) or None,
                     name=_action_name(action),
                 )
                 messages.append(self._history.add(message))
@@ -551,7 +561,7 @@ class _RunReader:
     def _compact(self, compaction: dict[str, Any], text: str) -> Message | None:
         history, boundary = self._history, compaction.get("boundary")
         summarized = self._reader.summarized
-        summary = _str(compaction.get("summary")) or text
+        summary = _summary(compaction) or text
         first, last = _int(compaction.get("step_id_start")), _int(compaction.get("step_id_end"))
         if not self._reader.may_copy(history.context().length + len(self._seen.messages)):
             boundary = "append"
@@ -570,7 +580,7 @@ class _RunReader:
         if boundary == "truncate":
             return history.note("an unknown part of the earlier context was trimmed here")
         if boundary != "append":
-            history.note(f"unknown context change: {_str(boundary)[:40] or 'not named'}")
+            history.note(f"unknown context change: {as_str(boundary)[:40] or 'not named'}")
         return history.add(Message("system", summary), in_turn=False) if summary else None
 
 
@@ -578,28 +588,28 @@ class _RunReader:
 def _is_merged(run: Run, step: dict[str, Any]) -> bool:
     """Whether a copied step comes from a candidate that won. A candidate's own copy of its
     parent's first steps has the same reason."""
-    origin = _str(step.get("original_trajectory_id"))
-    is_prefix = origin == _str(run.record.get("parent_trajectory_id"))
+    origin = as_str(step.get("original_trajectory_id"))
+    is_prefix = origin == as_str(run.record.get("parent_trajectory_id"))
     return step.get("original_trajectory_reason") == "candidate" and not is_prefix
 
 
 def _agent_name(run: Run) -> str:
-    return _str(_dict(run.record.get("agent")).get("name")) or "agent"
+    return as_str(as_dict(run.record.get("agent")).get("name")) or "agent"
 
 
 def _model(owner: dict[str, Any]) -> str:
-    return _str(_dict(owner.get("model")).get("name"))
+    return as_str(as_dict(owner.get("model")).get("name"))
 
 
 def _v1(owner: dict[str, Any]) -> dict[str, Any]:
-    return _dict(_dict(owner.get("extensions")).get(_V1))
+    return as_dict(as_dict(owner.get("extensions")).get(_V1))
 
 
 def _int(value: Any) -> int | None:
     """A count. Some JSON writers send 64-bit integers as strings."""
     if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) < 20:
         value = int(value)
-    return _count(value)
+    return as_count(value)
 
 
 def _usage(metrics: dict[str, Any], prefix: str = "") -> Usage:
@@ -614,52 +624,52 @@ def _usage(metrics: dict[str, Any], prefix: str = "") -> Usage:
         cache_read=_int(metrics.get(f"{prefix}cache_read_tokens")),
         cache_write=_int(metrics.get(f"{prefix}cache_write_tokens")),
         reasoning=_int(metrics.get(f"{prefix}reasoning_tokens")) or None,
-        cost=_number(metrics.get(f"{prefix}cost_usd")),
+        cost=as_number(metrics.get(f"{prefix}cost_usd")),
     )
 
 
 def _actions(step: dict[str, Any]) -> list[dict[str, Any]]:
     """The step's actions in the order the model produced them."""
     order: dict[str, int] = {}
-    for part in _dicts(step.get("content")):
-        order.setdefault(_str(part.get("action_id")), len(order))
-    actions = _dicts(step.get("actions"))
-    return sorted(actions, key=lambda a: order.get(_str(a.get("action_id")), len(order)))
+    for part in as_dicts(step.get("content")):
+        order.setdefault(as_str(part.get("action_id")), len(order))
+    actions = as_dicts(step.get("actions"))
+    return sorted(actions, key=lambda a: order.get(as_str(a.get("action_id")), len(order)))
 
 
 def _action_name(action: dict[str, Any]) -> str:
-    return _str(action.get("name")) or "unknown_tool"
+    return as_str(action.get("name")) or "unknown_tool"
 
 
 def _output(action: dict[str, Any]) -> str:
-    text = _parts_text(_dicts(action.get("output")))
-    return text or _error_text(_dict(action.get("error")), "")
+    text = _parts_text(as_dicts(action.get("output")))
+    return text or _error_text(as_dict(action.get("error")), "")
 
 
 def _action_error(action: dict[str, Any], output: str) -> str | None:
     if action.get("errored") is True or isinstance(action.get("error"), dict):
         first = (output.strip().splitlines() or ["tool error"])[0]
-        return _error_text(_dict(action.get("error")), first)
+        return _error_text(as_dict(action.get("error")), first)
     if action.get("errored") is False:
         return None
-    return _tool_error({"content": output})  # not recorded, so read it as v1 does
+    return tool_error(output)  # not recorded, so read it as v1 does
 
 
 def _error_text(error: dict[str, Any], default: str) -> str:
-    return (_str(error.get("message")) or _str(error.get("code")) or default)[:300]
+    return (as_str(error.get("message")) or as_str(error.get("code")) or default)[:300]
 
 
 def _approval(action: dict[str, Any]) -> str:
-    approval = _dict(action.get("approval"))
-    if not (decision := _str(approval.get("decision"))):
+    approval = as_dict(action.get("approval"))
+    if not (decision := as_str(approval.get("decision"))):
         return ""
-    by, reason = _str(approval.get("authority")), _str(approval.get("reason"))
+    by, reason = as_str(approval.get("authority")), as_str(approval.get("reason"))
     return decision + (f" by {by}" if by else "") + (f": {reason[:300]}" if reason else "")
 
 
 def _step_text(step: dict[str, Any]) -> str:
-    known = {_str(a.get("action_id")) for a in _dicts(step.get("actions"))}
-    return _parts_text(_dicts(step.get("content")), known) + _changes(step)
+    known = {as_str(a.get("action_id")) for a in as_dicts(step.get("actions"))}
+    return _parts_text(as_dicts(step.get("content")), known) + _changes(step)
 
 
 def _parts_text(parts: list[dict[str, Any]], actions: set[str] | None = None) -> str:
@@ -668,30 +678,34 @@ def _parts_text(parts: list[dict[str, Any]], actions: set[str] | None = None) ->
     gap = False
     for part in parts:
         text = _part_text(part)
-        if (action := _str(part.get("action_id"))) and action not in (actions or ()):
+        if (action := as_str(part.get("action_id"))) and action not in (actions or ()):
             text += f"[action {action[:100]}: not in the file]"
         text += _changes(part) if not isinstance(part.get("reasoning"), dict) else ""
         if text and gap and out:
             out.append("\n")
         gap = not text or gap and not out
         out += [text] if text else []
-    return "".join(out)
+    return strip_media("".join(out))
+
+
+def _summary(compaction: dict[str, Any]) -> str:
+    return strip_media(as_str(compaction.get("summary")))
 
 
 def _part_text(part: dict[str, Any]) -> str:
     if isinstance(text := part.get("text"), str):
         return text
     if isinstance(data := part.get("data"), dict):
-        return _json_text(data)
+        return json_text(data)
     if isinstance(part.get("source"), dict):
-        return f"[{_str(part.get('type'))[:40] or 'media'}: {_where(part['source'])}]"
+        return f"[{as_str(part.get('type'))[:40] or 'media'}: {_where(part['source'])}]"
     return ""
 
 
 def _reasoning(step: dict[str, Any]) -> str:
     texts = (
-        _str(_dict(part.get("reasoning")).get("text")) + _changes(part)
-        for part in _dicts(step.get("content"))
+        as_str(as_dict(part.get("reasoning")).get("text")) + _changes(part)
+        for part in as_dicts(step.get("content"))
         if isinstance(part.get("reasoning"), dict)
     )
     return "\n\n".join(text for text in texts if text.strip())
@@ -699,22 +713,22 @@ def _reasoning(step: dict[str, Any]) -> str:
 
 def _where(blob: dict[str, Any]) -> str:
     """Names a stored blob. It is never opened: the agent chose where it points."""
-    where = _str(blob.get("uri")) or _str(blob.get("digest")) or "unknown"
+    where = as_str(blob.get("uri")) or as_str(blob.get("digest")) or "unknown"
     return "inline data left out" if where.startswith("data:") else where[:300]
 
 
 def _changes(owner: dict[str, Any]) -> str:
     """Notes for fields the writer shortened, stored elsewhere or redacted."""
     notes = ""
-    for key, change in list(_dict(owner.get("modified_fields")).items())[:20]:
-        cut, redactions = _dict(change).get("truncation"), _dict(change).get("redactions")
+    for key, change in list(as_dict(owner.get("modified_fields")).items())[:20]:
+        cut, redactions = as_dict(change).get("truncation"), as_dict(change).get("redactions")
         if isinstance(cut, dict):
-            size, blob = _int(cut.get("original_bytes")), _dict(cut.get("blob"))
+            size, blob = _int(cut.get("original_bytes")), as_dict(cut.get("blob"))
             notes += f"[{key[:100]} was shortened in the file"
             notes += f" from {size} bytes" if size is not None else ""
             notes += f"; the full content is stored at {_where(blob)}]" if blob else "]"
         if redactions:
-            reasons = sorted({_str(r.get("reason")) for r in _dicts(redactions)} - {""})
+            reasons = sorted({as_str(r.get("reason")) for r in as_dicts(redactions)} - {""})
             notes += f"[{key[:100]} was redacted in the file"
             notes += f": {', '.join(reasons)[:100]}]" if reasons else "]"
     return notes

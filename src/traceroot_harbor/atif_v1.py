@@ -7,28 +7,27 @@ null or wrong-typed field reads as absent.
 
 from __future__ import annotations
 
-import json
-import math
 from collections.abc import Iterable
 from typing import Any
 
+from .fields import (
+    as_count,
+    as_dict,
+    as_dicts,
+    as_number,
+    as_str,
+    json_text,
+    parse_time,
+    tool_arguments,
+    tool_error,
+)
 from .history import History, shorten, strip_media
 from .ids import trace_id_hex
-from .jobdir import parse_time
 from .nodes import Message, Node, Usage, span_id
 
-_MAX_COUNT = 2**63 - 1  # the largest integer a span attribute holds
 _TOOL_STEP_NS = 1_000_000  # v1 has no tool times, so calls are spaced 1 ms apart
 _REASONING_PREVIEW_BYTES = 1024
 _UNLINKED = "harbor.unlinked_tool_output"
-_ERROR_PREFIXES = (
-    "Error executing tool",
-    "Error:",
-    "ECONNRESET",
-    "ETIMEDOUT",
-    "ECONNREFUSED",
-    "Traceback (most recent call last)",
-)
 
 
 def read_trajectory(trajectory: dict[str, Any], seed: str) -> tuple[Node, int]:
@@ -52,17 +51,17 @@ class _Reader:
         self._base = trace_id_hex(seed)
         if trajectory_id := trajectory.get("trajectory_id"):
             self._base += f":{trajectory_id}"
-        self._agent = _dict(trajectory.get("agent"))
-        self._model = _str(self._agent.get("model_name"))
-        self._steps = _dicts(trajectory.get("steps"))
+        self._agent = as_dict(trajectory.get("agent"))
+        self._model = as_str(self._agent.get("model_name"))
+        self._steps = as_dicts(trajectory.get("steps"))
         # When every step is marked as copied, the mark says nothing: read them all.
         self._active = [s for s in self._steps if not s.get("is_copied_context")] or self._steps
-        self._call_ids = {_str(c.get("tool_call_id")) for s in self._active for c in _calls(s)}
+        self._call_ids = {as_str(c.get("tool_call_id")) for s in self._active for c in _calls(s)}
         self._call_ids.discard("")
         # The last result wins when an agent reuses a call id. Subagent span ids depend on it.
         self._results = {_call_id(r): r for s in self._active for r in _results(s) if _call_id(r)}
-        subagents = _dicts(trajectory.get("subagent_trajectories"))
-        self._subagents = {i: s for s in subagents if (i := _str(s.get("trajectory_id")))}
+        subagents = as_dicts(trajectory.get("subagent_trajectories"))
+        self._subagents = {i: s for s in subagents if (i := as_str(s.get("trajectory_id")))}
         self._referenced: set[str] = set()
         self.unreferenced = len(subagents)
         self._history = History()
@@ -111,7 +110,9 @@ class _Reader:
 
     def _root(self, times: list[int]) -> Node:
         agent, trajectory = self._agent, self._trajectory
-        root = self._node("AGENT", "root", _str(agent.get("name")) or "agent", times[0], times[-1])
+        root = self._node(
+            "AGENT", "root", as_str(agent.get("name")) or "agent", times[0], times[-1]
+        )
         root.input = root.output = ""
         root.attrs = {
             "agent.name": agent.get("name"),
@@ -123,16 +124,16 @@ class _Reader:
         }
         tools = agent.get("tool_definitions")
         for i, tool in enumerate(tools if isinstance(tools, list) else []):
-            root.text_attrs[f"llm.tools.{i}.tool.json_schema"] = _json_text(tool)
-        metrics = _dict(trajectory.get("final_metrics"))
-        prompt = _count(metrics.get("total_prompt_tokens"))
-        completion = _count(metrics.get("total_completion_tokens"))
+            root.text_attrs[f"llm.tools.{i}.tool.json_schema"] = json_text(tool)
+        metrics = as_dict(trajectory.get("final_metrics"))
+        prompt = as_count(metrics.get("total_prompt_tokens"))
+        completion = as_count(metrics.get("total_completion_tokens"))
         known = [n for n in (prompt, completion) if n is not None]
         root.usage = Usage(
             prompt=prompt,
             completion=completion,
             total=sum(known) if known else None,
-            cost=_number(metrics.get("total_cost_usd")),
+            cost=as_number(metrics.get("total_cost_usd")),
         )
         return root
 
@@ -140,15 +141,15 @@ class _Reader:
         parent = turn
         calls = step.get("llm_call_count")
         if calls != 0:  # 0 marks tools that ran without a model call
-            model = _str(step.get("model_name")) or self._model
+            model = as_str(step.get("model_name")) or self._model
             parent = self._node("LLM", f"llm:{index}", model or "llm", ts, end)
             parent.context = self._history.context()
             parent.output = _text(step.get("message"))
             parent.usage = _step_usage(step)
             parent.attrs = {
                 "llm.model_name": model or None,
-                "llm.stop_reason": _str(_dict(step.get("extra")).get("stop_reason")) or None,
-                "metadata.aggregated_llm_calls": calls if (_count(calls) or 0) > 1 else None,
+                "llm.stop_reason": as_str(as_dict(step.get("extra")).get("stop_reason")) or None,
+                "metadata.aggregated_llm_calls": calls if (as_count(calls) or 0) > 1 else None,
             }
             reasoning = step.get("reasoning_content")
             if isinstance(reasoning, str) and reasoning.strip():
@@ -162,19 +163,19 @@ class _Reader:
         tools: list[Node] = []
         own = {_call_id(r): r for r in _results(step)}
         for i, call in enumerate(_calls(step)):
-            call_id = _str(call.get("tool_call_id"))
+            call_id = as_str(call.get("tool_call_id"))
             linked = self._results.get(call_id, {})
             result = own.get(call_id, linked) if call_id else {}
             start = ts + (i + 1) * _TOOL_STEP_NS
             tool = self._node("TOOL", f"tool:{index}:{i}", _tool_name(call), start, start)
             tool.attrs["tool.name"] = tool.name
-            tool.input = _json_text(_arguments(call))
+            tool.input = json_text(tool_arguments(call))
             tool.output = _text(result.get("content"))
             tool.error = _tool_error(result)
             tools.append(tool)
             refs = linked.get("subagent_trajectory_ref")
             for n, ref in enumerate(refs if isinstance(refs, list) else [refs]):
-                ref_id = _str(_dict(ref).get("trajectory_id"))
+                ref_id = as_str(as_dict(ref).get("trajectory_id"))
                 if ref_id in self._subagents:
                     seed = f"{self._seed}:subagent:{span_id(tool.seed).hex()}:{n}:{ref_id}"
                     reader = _Reader(self._subagents[ref_id], seed)
@@ -194,7 +195,7 @@ class _Reader:
         source, text = step.get("source"), _text(step.get("message"))
         if marker := _marker(step):
             summary = _results_text(step)
-            boundary = _dict(marker).get("boundary")
+            boundary = as_dict(marker).get("boundary")
             if boundary == "replace":
                 # The spec drops the system prompt here too. Agents send it with every call.
                 # Results without text only point to a subagent. The model did not see the
@@ -210,7 +211,7 @@ class _Reader:
                 self._history.note("an unknown part of the earlier context was trimmed here")
             else:
                 if boundary != "append":
-                    self._history.note(f"unknown context change: {_json_text(marker)}")
+                    self._history.note(f"unknown context change: {json_text(marker)}")
                 if summary or text:
                     self._history.add(
                         Message("system", summary or text), in_turn=in_turn and not summary
@@ -218,9 +219,9 @@ class _Reader:
             return
         calls = [
             {
-                "id": _str(c.get("tool_call_id")),
+                "id": as_str(c.get("tool_call_id")),
                 "name": _tool_name(c),
-                "arguments": _arguments(c),
+                "arguments": tool_arguments(c),
             }
             for c in _calls(step)
             if source == "agent"
@@ -244,70 +245,52 @@ class _Reader:
 
 
 def _step_usage(step: dict[str, Any]) -> Usage:
-    metrics = _dict(step.get("metrics"))
-    extra = _dict(metrics.get("extra"))
-    details = _dict(extra.get("output_tokens_details"))
+    metrics = as_dict(step.get("metrics"))
+    extra = as_dict(metrics.get("extra"))
+    details = as_dict(extra.get("output_tokens_details"))
     return Usage(
-        prompt=_count(metrics.get("prompt_tokens")),
-        completion=_count(metrics.get("completion_tokens")),
-        cache_read=_count(metrics.get("cached_tokens")),
-        cache_write=_count(extra.get("cache_creation_input_tokens")),
-        cache_write_1h=_count(_dict(extra.get("cache_creation")).get("ephemeral_1h_input_tokens"))
+        prompt=as_count(metrics.get("prompt_tokens")),
+        completion=as_count(metrics.get("completion_tokens")),
+        cache_read=as_count(metrics.get("cached_tokens")),
+        cache_write=as_count(extra.get("cache_creation_input_tokens")),
+        cache_write_1h=as_count(
+            as_dict(extra.get("cache_creation")).get("ephemeral_1h_input_tokens")
+        )
         or None,
-        reasoning=_count(details.get("thinking_tokens"))
-        or _count(details.get("reasoning_tokens"))
+        reasoning=as_count(details.get("thinking_tokens"))
+        or as_count(details.get("reasoning_tokens"))
         or None,
-        cost=_number(metrics.get("cost_usd")),
+        cost=as_number(metrics.get("cost_usd")),
     )
 
 
 def _tool_error(result: dict[str, Any]) -> str | None:
-    """v1 has no error field for tools, so read the usual flags and the start of the output.
-
-    Only the start counts: a marker deep inside a long log is usually quoted text.
-    """
-    text = _text(result.get("content"))
-    raw = text.encode("utf-8", "replace")
-    if len(raw) > 2048:  # the same bytes as before full content, so imported statuses hold
-        text = raw[:2034].decode("utf-8", "ignore")
-    lines = text.strip().splitlines()
-    if result.get("is_error") is True or _dict(result.get("extra")).get("is_error") is True:
-        return (lines or ["tool error"])[0][:300]
-    if "[error] tool reported failure" in text.lower() or text.lstrip().startswith(_ERROR_PREFIXES):
-        return lines[0][:300]
-    return None
+    """v1 has no error field for tools, so read the usual flags and the start of the output."""
+    failed = result.get("is_error") is True or as_dict(result.get("extra")).get("is_error") is True
+    return tool_error(_text(result.get("content")), failed)
 
 
 def _marker(step: dict[str, Any]) -> Any:
     """The context_management entry of a system step, if it has one."""
     if step.get("source") != "system":
         return None
-    return _dict(step.get("extra")).get("context_management")
+    return as_dict(step.get("extra")).get("context_management")
 
 
 def _calls(step: dict[str, Any]) -> list[dict[str, Any]]:
-    return _dicts(step.get("tool_calls"))
+    return as_dicts(step.get("tool_calls"))
 
 
 def _tool_name(call: dict[str, Any]) -> str:
-    return _str(call.get("function_name")) or "unknown_tool"
-
-
-def _arguments(call: dict[str, Any]) -> Any:
-    arguments = call.get("arguments", {})
-    if arguments is None or isinstance(arguments, str):
-        return strip_media(arguments or "")
-    text = _json_text(arguments)
-    stripped = strip_media(text)
-    return arguments if stripped == text else json.loads(stripped)
+    return as_str(call.get("function_name")) or "unknown_tool"
 
 
 def _results(step: dict[str, Any]) -> list[dict[str, Any]]:
-    return _dicts(_dict(step.get("observation")).get("results"))
+    return as_dicts(as_dict(step.get("observation")).get("results"))
 
 
 def _call_id(result: dict[str, Any]) -> str:
-    return _str(result.get("source_call_id"))
+    return as_str(result.get("source_call_id"))
 
 
 def _join(results: Iterable[dict[str, Any]]) -> str:
@@ -323,50 +306,22 @@ def _text(content: Any) -> str:
     if content is None:
         return ""
     if not isinstance(content, list):
-        return strip_media(_json_text(content))
+        return strip_media(json_text(content))
     parts: list[str] = []
     for part in content:
         if isinstance(part, str):
             parts.append(part)
         elif isinstance(part, dict):
-            kind = _str(part.get("type")) or "text"
-            source = _dict(part.get("source"))
+            kind = as_str(part.get("type")) or "text"
+            source = as_dict(part.get("source"))
             if kind == "text" or (not source and isinstance(part.get("text"), str)):
-                parts.append(_str(part.get("text")))
+                parts.append(as_str(part.get("text")))
                 continue
-            where = _str(source.get("path")) or _str(source.get("url")) or "unknown"
+            where = as_str(source.get("path")) or as_str(source.get("url")) or "unknown"
             parts.append(f"[{kind}: {'inline data' if where.startswith('data:') else where}]")
     return strip_media("".join(parts))
-
-
-def _json_text(value: Any) -> str:
-    return value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
 
 
 def _time(step: dict[str, Any]) -> int:
     parsed = parse_time(step.get("timestamp"))
     return max(0, int(parsed.timestamp() * 1_000_000_000)) if parsed else 0
-
-
-def _dict(value: Any) -> dict[str, Any]:
-    return value if isinstance(value, dict) else {}
-
-
-def _dicts(value: Any) -> list[dict[str, Any]]:
-    return [v for v in value if isinstance(v, dict)] if isinstance(value, list) else []
-
-
-def _str(value: Any) -> str:
-    return value if isinstance(value, str) else ""
-
-
-def _number(value: Any) -> Any:
-    """A finite number with its recorded type, else None."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    return value if math.isfinite(value) else None
-
-
-def _count(value: Any) -> int | None:
-    number = _number(value)
-    return int(number) if number is not None and 0 <= number <= _MAX_COUNT else None

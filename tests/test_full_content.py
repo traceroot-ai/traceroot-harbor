@@ -15,7 +15,6 @@ from traceroot_harbor.jobdir import read_job
 from traceroot_harbor.nodes import Message
 from traceroot_harbor.spans import COST, KIND, TOK_CACHE, TOK_COMPLETION, TOK_PROMPT, _get
 from traceroot_harbor.spans import build_trace as build
-from traceroot_harbor.upload import MAX_TRACE_REQUEST_BYTES
 
 from .conftest import write_job
 
@@ -436,7 +435,6 @@ def test_what_fit_the_limit_before_still_fits(tmp_path, monkeypatch, steps, slac
     trial = _trial(tmp_path, _trajectory(*steps))
     old = convert_trajectory(copy.deepcopy(trial.trajectory), trace_seed="u")
     limit = int(old.ByteSize() * slack)
-    assert spans_module.REQUEST_LIMIT_BYTES == MAX_TRACE_REQUEST_BYTES
     monkeypatch.setattr(spans_module, "REQUEST_LIMIT_BYTES", limit)
     monkeypatch.setattr(spans_module, "TARGET_REQUEST_BYTES", limit * 15 // 16)
     built = build(trial)

@@ -12,7 +12,7 @@ from .client import ApiError, Client, trace_summary
 from .ids import digest
 from .jobdir import Job
 from .plan import JobPlan, PartitionPlan
-from .spans import BuiltTrace, build_trace
+from .spans import REQUEST_LIMIT_BYTES, BuiltTrace, build_trace
 from .state import State
 
 STAGES = ("dataset", "run", "results", "traces")
@@ -45,7 +45,7 @@ class ImportReport:
 
 
 MAX_VERSION_CHANGES = 1000  # the public dataset-version endpoint rejects longer change lists
-MAX_TRACE_REQUEST_BYTES = 16 * 1024 * 1024  # TraceRoot's default for an uncompressed trace POST
+MAX_TRACE_REQUEST_BYTES = REQUEST_LIMIT_BYTES  # TraceRoot's default for an uncompressed trace POST
 
 
 class ImportLimitError(Exception):

@@ -237,6 +237,18 @@ def test_totals_that_repeat_other_calls_are_not_counted(tmp_path):
     assert _sum(build_trace(_trial(tmp_path / "copied", runs)), TOK_PROMPT) == 10
 
 
+@pytest.mark.parametrize("with_retry", [False, True])
+def test_usage_that_only_harbor_recorded_goes_on_the_root(tmp_path, with_retry):
+    runs = {"main": ({"agent": {"name": "a"}}, [_said("user", "go", 1), _said("agent", "hi", 2)])}
+    if with_retry:  # its cost is over the trial's, so its tokens are not the trial's either
+        runs["again"] = (_child("retry"), [_call("thrown away", 2, cost=0.9)])
+    built = build_trace(_trial(tmp_path, runs, cost=0.5))
+    root = _spans(built)[0]
+    assert [_get(root, k) for k in (TOK_PROMPT, TOK_COMPLETION, TOK_CACHE)] == [100, 10, 20]
+    assert _get(root, "llm.model_name") == "m"
+    assert (_sum(built, TOK_PROMPT), built.cost_total) == (100, 0.5)
+
+
 def test_odd_but_valid_records(tmp_path):
     routed = {"extensions": {"com.harborframework.v1": {"llm_call_count": 0}}}
     text_numbers = {**_call("two", 2), "metrics": {"input_tokens": "10", "output_tokens": "2"}}
@@ -378,6 +390,17 @@ def test_stored_and_changed_content_is_noted_and_never_opened(tmp_path):
     assert "[image: file://" in sent
     assert "output was shortened in the file from 9000 bytes" in sent
     assert "do not read" not in sent
+
+
+def test_inline_media_is_left_out(tmp_path):
+    uri = "data:image/png;base64," + "QUJD" * 500
+    image = {"type": "image", "source": {"uri": uri}}
+    action = _action("a", f"saw {uri}", arguments={"image": uri})
+    action["output"].append(image)
+    steps = [_said("user", f"look {uri}", 1), _call("one", 2, action), _call("two", 3)]
+    sent = str(build_trace(_trial(tmp_path, {"main": ({}, steps)})).request)
+    assert "QUJD" not in sent
+    assert "base64 characters left out" in sent and "inline data left out" in sent
 
 
 def test_times_stay_inside_the_trial(tmp_path):

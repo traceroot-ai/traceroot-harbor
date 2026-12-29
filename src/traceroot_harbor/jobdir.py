@@ -8,12 +8,13 @@ import math
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import UTC, datetime
+from datetime import datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import Any
 
-if TYPE_CHECKING:
-    from .atif_v2 import Document
+from .atif_v2 import FILE_NAME as V2_FILE_NAME
+from .atif_v2 import Document, read_document
+from .fields import parse_time
 
 # Exceptions after which Harbor has no reward at all (the verifier produced nothing).
 MISSING_REWARD_EXCEPTIONS = frozenset({"RewardFileNotFoundError", "RewardFileEmptyError"})
@@ -133,16 +134,6 @@ def _load(path: Path) -> Any:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, RecursionError) as exc:
         raise JobReadError(f"cannot read {path}: {exc}") from exc
-
-
-def parse_time(value: Any) -> datetime | None:
-    if not isinstance(value, str) or not value:
-        return None
-    try:
-        parsed = datetime.fromisoformat(value)
-    except ValueError:
-        return None
-    return parsed if parsed.tzinfo else parsed.replace(tzinfo=UTC)
 
 
 def _number(value: Any) -> float | None:
@@ -300,8 +291,6 @@ def _extends_session(previous: dict[str, Any], current: dict[str, Any]) -> bool:
 def _read_v2(
     trial_dir: Path, step_results: Any, resumes: bool, warnings: list[str]
 ) -> tuple[Document | None, list[tuple[int, str, Document]]]:
-    from .atif_v2 import read_document  # it builds on this module
-
     found: list[str] = []
     steps, _ = _read_step_trajectories(
         trial_dir,
@@ -484,11 +473,9 @@ def _trial_from(
     step_trajectories: list[tuple[int, str, dict[str, Any] | Document]] = []
     only_v2: list[str] = []
 
-    def read_v1_step(
-        agent_dir: Path, warnings: list[str]
-    ) -> tuple[dict[str, Any] | None, int]:
+    def read_v1_step(agent_dir: Path, warnings: list[str]) -> tuple[dict[str, Any] | None, int]:
         found, ignored = _read_v1(agent_dir, warnings)
-        if not found and os.path.lexists(agent_dir / "trajectory.atif.jsonl"):
+        if not found and os.path.lexists(agent_dir / V2_FILE_NAME):
             only_v2.append(agent_dir.parent.name)
         return found, ignored
 
