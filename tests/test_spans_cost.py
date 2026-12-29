@@ -144,3 +144,16 @@ def test_model_calls_without_usage_report_zero_tokens(tmp_path):
     trajectory = traj([None], total=None, tokens=False)
     root = _spans(build_trace(_trial(tmp_path / "b", {"task": "a", "traj": trajectory})))[0]
     assert (_get(root, TOK_PROMPT), _get(root, TOK_COMPLETION)) == (100, 10)
+
+
+@pytest.mark.parametrize(("total", "warned"), [(100, False), (900, True)])
+def test_prompt_tokens_that_no_model_call_reports_are_named_in_a_warning(tmp_path, total, warned):
+    trajectory = traj([None, None], total=None)
+    trajectory["steps"][2]["metrics"] = {}
+    trajectory["final_metrics"]["total_prompt_tokens"] = total
+    built = build_trace(_trial(tmp_path, {"task": "a", "traj": trajectory}))
+    root = _spans(built)[0]
+    assert (_get(root, TOK_PROMPT), _get(root, "harbor.prompt_total")) == (None, total)
+    assert [w.startswith("reported total prompt tokens exceed") for w in built.warnings] == (
+        [True] if warned else []
+    )

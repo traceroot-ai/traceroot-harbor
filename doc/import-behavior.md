@@ -27,6 +27,8 @@ A trial without a trajectory still gets a minimal trace. If the model name is mi
 counts remain available in the result's candidate output but the trace has no token columns.
 A model call without reported usage is sent with zero tokens and `harbor.usage_reported = false`,
 so TraceRoot does not estimate tokens from the conversation text.
+If a trajectory reports more prompt tokens in total than its model calls do, the import warns. The
+difference is kept in the `harbor.*` metadata of the agent span and is not counted.
 
 ## Traces and trial metadata
 
@@ -40,12 +42,14 @@ so TraceRoot does not estimate tokens from the conversation text.
 - **Complete content.** Tool arguments and results, model output, reasoning, and tool definitions
   are uploaded in full when the trace fits the size limit below. Earlier releases cut tool content
   at 2 KB and model content at 10 KB, so more of the recorded tool output now leaves your machine.
-  Images and audio appear as a short placeholder. Results that Harbor did not link to a tool call
-  are on the model-call span as `harbor.unlinked_tool_output`.
+  Images and audio appear as a short placeholder, also when they are base64 inside text: `data:`
+  URIs and values of 1,024 or more characters under a JSON `data` key. Other base64 stays. Results
+  that Harbor did not link to a tool call are kept as `harbor.unlinked_tool_output` on the
+  model-call span, or on the first tool span when the step made no model call.
 - **Model inputs.** Each model call shows the conversation so far: system, user, and assistant
   messages, tool calls, and tool results. The importer rebuilds this from the saved trajectory, so
   it is not a copy of the request the agent sent. After a compaction that replaces the context,
-  inputs start again from the system prompt and the summary. ATIF v1 does not mention the system
+  inputs start again from the system prompt and the summary, or a note when none was recorded. ATIF v1 does not mention the system
   prompt there. The importer keeps it because agents send it with every call. ATIF v1 also does
   not say what a `truncate` removed, so the history stays and a note marks the spot.
 - **Trajectories that are not read.** Continuation files (`trajectory.cont-N.json`), summarization

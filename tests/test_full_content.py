@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import copy
 import json
+import time
 
 import pytest
 from harbor_atif2otel.convert import convert_trajectory
 
 from traceroot_harbor import spans as spans_module
-from traceroot_harbor.history import History, InputWriter, Level
+from traceroot_harbor.history import History, InputWriter, Level, strip_media
 from traceroot_harbor.jobdir import read_job
 from traceroot_harbor.nodes import Message
 from traceroot_harbor.spans import COST, KIND, TOK_CACHE, TOK_COMPLETION, TOK_PROMPT, _get
@@ -118,6 +119,7 @@ def test_model_input_is_the_conversation_so_far(tmp_path):
         {"type": "text", "text": "see "},
         {"type": "image", "source": {"path": "a.png"}},
         {"type": "audio", "source": {"path": "data:audio/wav;base64,AAAA"}},
+        {"type": "output_text", "text": " ok"},
     ]
     built = build(
         _trial(
@@ -147,7 +149,7 @@ def test_model_input_is_the_conversation_so_far(tmp_path):
             "role": "tool",
             "tool_call_id": "c1",
             "name": "bash",
-            "content": "see [image: a.png][audio: inline data]",
+            "content": "see [image: a.png][audio: inline data] ok",
         },
         {"role": "tool", "content": "terminal"},
     ]
@@ -165,6 +167,7 @@ def test_model_input_is_the_conversation_so_far(tmp_path):
     [
         (_marker("replace", results=["summary"]), ["rules", "summary"]),
         (_marker("replace", "handed off"), ["rules", "handed off"]),
+        (_marker("replace", "handed off", results=[None]), ["rules", "earlier messages were"]),
         (_marker("append", results=["fact"]), ["rules", "go", "one", "fact"]),
         (_marker("truncate"), ["rules", "go", "one", "an unknown part"]),
         (_marker("fold", results=["x"]), ["rules", "go", "one", "unknown context change", "x"]),
@@ -298,6 +301,67 @@ def test_structure_matches_earlier_releases_and_smallest_form_is_not_larger(
                     assert len(value.encode()) <= limit, (now.name, key)
         for messages in _inputs(built):
             assert {m["role"] for m in messages} <= {"user", "system"}
+
+
+def test_inline_media_becomes_a_placeholder_wherever_it_is_nested(tmp_path):
+    media = "iVBORw0K" * 500
+    block = json.dumps({"type": "image", "source": {"type": "base64", "data": media}})
+    saved = f"{block}\n[metadata] {json.dumps({'raw': block, 'again': json.dumps([block])})}"
+    kept = json.dumps({"cert": media, "data": "aGVsbG8=", "note": "data:image/png is a prefix"})
+    uri = f"<img src='data:image/svg+xml;charset=utf-8;base64,{media}'> end"
+    arguments = {"file": {"data": media}, "text": block, "cert": media}
+    trajectory = _trajectory(
+        _agent("a", ("c1", arguments, saved), ("c2", {}, kept), ("c3", {}, uri)), _agent("b")
+    )
+    built = build(_trial(tmp_path, trajectory))
+
+    left_out = "[4000 base64 characters left out]"
+    outputs = [_get(s, "output.value") for s in _of(built, "TOOL")]
+    assert outputs[0] == saved.replace(media, left_out) and outputs[0].count(left_out) == 3
+    assert outputs[1] == kept
+    assert outputs[2] == "<img src='[image/svg+xml: 4000 base64 characters left out]'> end"
+    clean = json.loads(_get(_of(built, "TOOL")[0], "input.value"))
+    assert clean == {
+        "file": {"data": left_out},
+        "text": block.replace(media, left_out),
+        "cert": media,
+    }
+    history = _inputs(built)[1]
+    assert history[0]["tool_calls"][0]["arguments"] == clean
+    assert [m["content"] for m in history[1:]] == outputs
+
+
+@pytest.mark.parametrize("text", ["data:" * 200_000, "data:a/" + ";a=b" * 200_000])
+def test_media_search_is_linear(text):
+    text += '"data": "' + "\\" * 200_000 + "A" * 1_000_000
+    started = time.perf_counter()
+    assert strip_media(text + "base64,") == text + "base64,"
+    assert time.perf_counter() - started < 2
+
+
+@pytest.mark.parametrize("broken_id", [None, "", ["odd"]])
+def test_unlinked_results_and_reused_call_ids(tmp_path, broken_id):
+    """Every result lands on a span, and a reused id keeps each step's own result and status."""
+    loose = [{"source_call_id": broken_id, "content": "loose"}]
+    trajectory = _trajectory(
+        _agent("", ("same", {}, "Error: first"), results=loose),
+        _agent("", ("same", {}, "fine"), results=loose, llm_call_count=0),
+        _agent("", results=loose, llm_call_count=0),
+        _agent("", results=loose, llm_call_count=0),
+    )
+    trajectory["steps"][0]["tool_calls"].append({"tool_call_id": broken_id, "arguments": {}})
+    built = build(_trial(tmp_path, trajectory))
+    failed, _, fine = _of(built, "TOOL")
+    assert [(_get(s, "output.value"), s.status.code) for s in (failed, fine)] == [
+        ("Error: first", 2),
+        ("fine", 1),
+    ]
+    unlinked = [(_get(s, KIND), _get(s, "harbor.unlinked_tool_output")) for s in _spans(built)]
+    assert [u for u in unlinked if u[1]] == [
+        ("AGENT", "loose\n\nloose"),
+        ("LLM", "loose"),
+        ("TOOL", "loose"),
+    ]
 
 
 def _long_trial(tmp_path, calls=150, size=6000):

@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import json
 from collections.abc import Iterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
@@ -65,6 +65,10 @@ class BuiltTrace:
     cost_total: float | None
     cost_case: str  # none | A | B | B-residual | B-conflict | fallback
     warnings: list[str] = field(default_factory=list)
+
+    def without_request(self) -> BuiltTrace:
+        """What readback needs. A job keeps this for every trial, but not every request."""
+        return replace(self, request=ExportTraceServiceRequest())
 
 
 def _get(span: Span, key: str) -> Any:
@@ -511,6 +515,7 @@ def _build(
     root = roots[0]
     # 1. Aggregates (agent, turn, subagent roots) that restate usage their LLM descendants
     #    already carry: keep the numbers as plain metadata and out of the usage attributes.
+    uncounted_tokens = False
     for s in spans:
         if _get(s, KIND) == "LLM":
             continue
@@ -521,6 +526,8 @@ def _build(
         if any(_get(s, k) is not None for k in TOKEN_KEYS) and any(
             _get(d, TOK_PROMPT) is not None or _get(d, TOK_COMPLETION) is not None for d in desc
         ):
+            in_calls = sum(_get(d, TOK_PROMPT) or 0 for d in desc)
+            uncounted_tokens |= (_get(s, TOK_PROMPT) or 0) > in_calls
             for k in TOKEN_KEYS:
                 v = _remove(s, k)
                 if v is not None:
@@ -529,6 +536,11 @@ def _build(
             # reported cost when its model-call children supply only tokens.
             if _get(s, COST) is None:
                 _set(s, OP, "invoke_agent")
+    if uncounted_tokens:
+        warnings.append(
+            "reported total prompt tokens exceed what the model calls report; the difference is "
+            "kept in harbor.* metadata only"
+        )
     # TraceRoot estimates tokens from the text of a model call that reports none. The input is
     # the whole conversation, so that would invent millions: send zeros instead.
     for s in spans:

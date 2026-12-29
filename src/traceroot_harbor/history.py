@@ -6,6 +6,7 @@ Trajectory readers write to ``History``. The span builder reads through ``InputW
 from __future__ import annotations
 
 import json
+import re
 from bisect import bisect_left
 from collections.abc import Collection
 from dataclasses import dataclass
@@ -125,6 +126,22 @@ CONTENT_CAPS = [2**n for n in range(23, 11, -1)]  # 8 MiB down to 4 KiB
 
 def size(text: str) -> int:
     return len(text) if text.isascii() else len(text.encode("utf-8", "replace"))
+
+
+# Only media that cannot be anything else: a data URI, or a long base64 value under the "data" key
+# of an image block. Agents also save such blocks as JSON text, with quotes escaped once or more.
+# Every repeat is possessive and ends at a character it cannot match, so matching is linear.
+_DATA_URI = re.compile(
+    r"data:([\w.+-]++/[\w.+-]++)(?:;[\w.+-]++=[\w.+-]++)*+;base64,([\w+/=-]++)", re.ASCII
+)
+_DATA_VALUE = re.compile(r'("data\\*+"\s*+:\s*+\\*+")([\w+/=-]{1024,}+)(?=\\*+")', re.ASCII)
+
+
+def strip_media(text: str) -> str:
+    """Replace inline media bytes with a placeholder. JSON text stays valid JSON."""
+    if "base64," in text:
+        text = _DATA_URI.sub(lambda m: f"[{m[1]}: {len(m[2])} base64 characters left out]", text)
+    return _DATA_VALUE.sub(lambda m: f"{m[1]}[{len(m[2])} base64 characters left out]", text)
 
 
 def shorten(text: str, cap: int) -> str:

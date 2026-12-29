@@ -12,7 +12,7 @@ import math
 from collections.abc import Iterable
 from typing import Any
 
-from .history import History, shorten
+from .history import History, shorten, strip_media
 from .ids import trace_id_hex
 from .jobdir import parse_time
 from .nodes import Message, Node, Usage, span_id
@@ -20,6 +20,7 @@ from .nodes import Message, Node, Usage, span_id
 _MAX_COUNT = 2**63 - 1  # the largest integer a span attribute holds
 _TOOL_STEP_NS = 1_000_000  # v1 has no tool times, so calls are spaced 1 ms apart
 _REASONING_PREVIEW_BYTES = 1024
+_UNLINKED = "harbor.unlinked_tool_output"
 _ERROR_PREFIXES = (
     "Error executing tool",
     "Error:",
@@ -56,8 +57,9 @@ class _Reader:
         self._steps = _dicts(trajectory.get("steps"))
         # When every step is marked as copied, the mark says nothing: read them all.
         self._active = [s for s in self._steps if not s.get("is_copied_context")] or self._steps
-        self._call_ids = {c.get("tool_call_id") for s in self._active for c in _calls(s)} - {None}
-        # The last result wins when an agent reuses a call id. Imported span statuses depend on it.
+        self._call_ids = {_str(c.get("tool_call_id")) for s in self._active for c in _calls(s)}
+        self._call_ids.discard("")
+        # The last result wins when an agent reuses a call id. Subagent span ids depend on it.
         self._results = {_call_id(r): r for s in self._active for r in _results(s) if _call_id(r)}
         subagents = _dicts(trajectory.get("subagent_trajectories"))
         self._subagents = {i: s for s in subagents if (i := _str(s.get("trajectory_id")))}
@@ -156,22 +158,21 @@ class _Reader:
                 parent.text_attrs["metadata.reasoning_content"] = shorten(
                     reasoning, _REASONING_PREVIEW_BYTES
                 )
-            unlinked = _join(r for r in _results(step) if _call_id(r) not in self._call_ids)
-            if unlinked:
-                parent.text_attrs["harbor.unlinked_tool_output"] = unlinked
             turn.children.append(parent)
+        tools: list[Node] = []
         own = {_call_id(r): r for r in _results(step)}
         for i, call in enumerate(_calls(step)):
             call_id = _str(call.get("tool_call_id"))
-            result = self._results.get(call_id, {})
+            linked = self._results.get(call_id, {})
+            result = own.get(call_id, linked) if call_id else {}
             start = ts + (i + 1) * _TOOL_STEP_NS
             tool = self._node("TOOL", f"tool:{index}:{i}", _tool_name(call), start, start)
             tool.attrs["tool.name"] = tool.name
             tool.input = _json_text(_arguments(call))
-            tool.output = _text(own.get(call_id, result).get("content")) if call_id else ""
+            tool.output = _text(result.get("content"))
             tool.error = _tool_error(result)
-            parent.children.append(tool)
-            refs = result.get("subagent_trajectory_ref")
+            tools.append(tool)
+            refs = linked.get("subagent_trajectory_ref")
             for n, ref in enumerate(refs if isinstance(refs, list) else [refs]):
                 ref_id = _str(_dict(ref).get("trajectory_id"))
                 if ref_id in self._subagents:
@@ -180,6 +181,13 @@ class _Reader:
                     tool.children.append(reader.read())
                     self._referenced.add(ref_id)
                     self.unreferenced += reader.unreferenced
+        parent.children.extend(tools)
+        unlinked = _join(r for r in _results(step) if _call_id(r) not in self._call_ids)
+        if unlinked:
+            # Without a model call the first tool is closest, else the run or turn itself.
+            holder = tools[0] if tools and parent is turn else parent
+            earlier = holder.text_attrs.get(_UNLINKED)
+            holder.text_attrs[_UNLINKED] = f"{earlier}\n\n{unlinked}" if earlier else unlinked
 
     def _remember(self, step: dict[str, Any], in_turn: bool = True) -> None:
         """Add what later model calls see of this step."""
@@ -189,7 +197,15 @@ class _Reader:
             boundary = _dict(marker).get("boundary")
             if boundary == "replace":
                 # The spec drops the system prompt here too. Agents send it with every call.
-                self._history.compact(summary or text)
+                # Results without text only point to a subagent. The model did not see the
+                # marker's own message then. Without results, the message is the summary.
+                summary = summary or ("" if _results(step) else text)
+                self._history.compact(summary)
+                if not summary:
+                    self._history.note(
+                        "earlier messages were replaced by a compaction. The summary follows in "
+                        "the next message or was not recorded"
+                    )
             elif boundary == "truncate":  # v1 does not say which steps were trimmed
                 self._history.note("an unknown part of the earlier context was trimmed here")
             else:
@@ -278,7 +294,11 @@ def _tool_name(call: dict[str, Any]) -> str:
 
 def _arguments(call: dict[str, Any]) -> Any:
     arguments = call.get("arguments", {})
-    return "" if arguments is None else arguments
+    if arguments is None or isinstance(arguments, str):
+        return strip_media(arguments or "")
+    text = _json_text(arguments)
+    stripped = strip_media(text)
+    return arguments if stripped == text else json.loads(stripped)
 
 
 def _results(step: dict[str, Any]) -> list[dict[str, Any]]:
@@ -302,20 +322,20 @@ def _text(content: Any) -> str:
     if content is None:
         return ""
     if not isinstance(content, list):
-        return content if isinstance(content, str) else _json_text(content)
+        return strip_media(_json_text(content))
     parts: list[str] = []
     for part in content:
         if isinstance(part, str):
             parts.append(part)
         elif isinstance(part, dict):
             kind = _str(part.get("type")) or "text"
-            if kind == "text":
+            source = _dict(part.get("source"))
+            if kind == "text" or (not source and isinstance(part.get("text"), str)):
                 parts.append(_str(part.get("text")))
                 continue
-            source = _dict(part.get("source"))
             where = _str(source.get("path")) or _str(source.get("url")) or "unknown"
             parts.append(f"[{kind}: {'inline data' if where.startswith('data:') else where}]")
-    return "".join(parts)
+    return strip_media("".join(parts))
 
 
 def _json_text(value: Any) -> str:
