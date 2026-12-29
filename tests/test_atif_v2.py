@@ -329,6 +329,42 @@ def test_a_winner_copied_again_by_a_fork_counts_once(tmp_path):
     assert _sum(build_trace(_trial(tmp_path, runs)), TOK_PROMPT) == 20
 
 
+def test_a_copied_run_with_its_parent_in_the_file_is_not_counted_again(tmp_path):
+    copied = {"original_trajectory_id": "(unknown)", "original_trajectory_reason": "continuation"}
+    runs = {
+        "main": ({}, [_said("user", "go", 1), _call("one", 2)]),
+        "next": (
+            _child("continuation"),
+            [_said("user", "go", 1, **copied), _call("one", 2, **copied)],
+        ),
+    }
+    built = build_trace(_trial(tmp_path, runs, cost=0.01))
+    assert (_sum(built, TOK_PROMPT), built.cost_case) == (10, "B")
+
+
+@pytest.mark.parametrize(("reason", "second", "tokens"), [("subagent", 7, 30), ("fork", 5, 20)])
+def test_winners_of_unknown_source_count_once_each(tmp_path, reason, second, tokens):
+    won = {"original_trajectory_id": "(unknown)", "original_trajectory_reason": "candidate"}
+    runs = {
+        "main": ({}, [_said("user", "go", 1), _call("won", 2, start_time=_at(5), **won)]),
+        "child": (
+            _child(reason),
+            [_call("won", 2, start_time=_at(second), **won), _call("more", 3)],
+        ),
+    }
+    assert _sum(build_trace(_trial(tmp_path, runs)), TOK_PROMPT) == tokens
+
+
+def test_steps_nested_too_deeply_to_compare_do_not_stop_the_job():
+    def nested():
+        value = []
+        for _ in range(100_000):
+            value = [value]
+        return atif_v2.Document("ATIF-v2.0", [atif_v2.Run("main", steps=[{"x": value}])])
+
+    assert nested().extends(nested())
+
+
 def test_a_winner_merged_last_gives_the_run_its_output(tmp_path):
     copied = {"original_trajectory_id": "arm", "original_trajectory_reason": "candidate"}
     runs = {

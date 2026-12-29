@@ -61,7 +61,10 @@ class Document:
     def extends(self, earlier: Document) -> bool:
         """Whether this file is a later snapshot of the same session."""
         now = {run.id: run.steps for run in self.runs}
-        return all(now.get(r.id, [])[: len(r.steps)] == r.steps for r in earlier.runs)
+        try:
+            return all(now.get(r.id, [])[: len(r.steps)] == r.steps for r in earlier.runs)
+        except RecursionError:  # equal up to that depth. Reading both could count the usage twice.
+            return True
 
 
 # ---------------------------------------------------------------- file -> document
@@ -243,12 +246,14 @@ class _Reader:
         for run in document.runs:
             for step in run.steps:
                 if _is_merged(run, step):
-                    self._winners.setdefault(as_str(step.get("original_trajectory_id")), run.id)
+                    self._winners.setdefault(_winner_key(step), run.id)
         # When every step is a copy from outside the file, the mark says nothing: read them all.
+        # With the parent in the file, "(unknown)" steps are the parent's.
         self._all_copied = {
             run.id
             for run in document.runs
-            if all(
+            if run.parent is None
+            and all(
                 (origin := as_str(s.get("original_trajectory_id"))) and origin not in self._ids
                 for s in run.steps
             )
@@ -366,7 +371,7 @@ class _Reader:
         only_record = (
             origin not in self._ids
             and _is_merged(run, step)
-            and self._winners.get(origin) == run.id
+            and self._winners.get(_winner_key(step)) == run.id
         )
         return bool(origin) and not only_record and run.id not in self._all_copied
 
@@ -591,6 +596,14 @@ def _is_merged(run: Run, step: dict[str, Any]) -> bool:
     origin = as_str(step.get("original_trajectory_id"))
     is_prefix = origin == as_str(run.record.get("parent_trajectory_id"))
     return step.get("original_trajectory_reason") == "candidate" and not is_prefix
+
+
+def _winner_key(step: dict[str, Any]) -> str:
+    """The candidate a merged step came from. Steps of unknown origin are told apart by themselves."""
+    origin = as_str(step.get("original_trajectory_id"))
+    if origin != "(unknown)":
+        return origin
+    return f"{origin}:{step.get('step_id')}:{as_str(step.get('start_time'))}"
 
 
 def _agent_name(run: Run) -> str:
