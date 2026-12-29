@@ -6,6 +6,7 @@ only place that applies size limits, so nodes always hold the complete recorded 
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -68,3 +69,7 @@ class Node:
     attrs: dict[str, Any] = field(default_factory=dict)
     text_attrs: dict[str, str] = field(default_factory=dict)  # content the size limit applies to
     children: list[Node] = field(default_factory=list)
+
+
+def span_id(seed: str) -> bytes:
+    return hashlib.sha256(seed.encode()).digest()[:8]
