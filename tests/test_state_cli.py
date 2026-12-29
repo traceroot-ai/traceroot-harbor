@@ -469,9 +469,12 @@ class StoringApi(FakeApi):
         super().__init__()
         self.stored: dict[bytes, object] = {}
         self.arrived = True
+        self.delayed = False  # accepts posts, but they are not readable yet
 
     def post_traces(self, payload):
         super().post_traces(payload)
+        if self.delayed:
+            return
         for resource in ExportTraceServiceRequest.FromString(payload).resource_spans:
             for scope in resource.scope_spans:
                 self.stored |= {s.span_id: s for s in scope.spans}
@@ -525,6 +528,36 @@ def test_trial_imported_before_its_format_was_read_gets_the_full_trace(tmp_path,
 
     assert run(state_dir)[0].sync_ok
     assert api.posted == 2
+
+
+def test_replacing_post_in_flight_is_not_doubled(tmp_path):
+    job_dir = write_job(tmp_path, [{"task": "a", "cost": 0.5}])
+    api = StoringApi()
+
+    def run():
+        job = read_job(job_dir)
+        state = State(tmp_path / "st", api.host, api.fingerprint, job.id)
+        return import_job(job, build_plan(job), api, state, wait_seconds=0.0)
+
+    assert run().sync_ok
+    v2 = v2_file({"main": ({}, [{"step_id": 1, "source": "agent"}])})
+    (job_dir / "a__0" / "agent" / "trajectory.atif.jsonl").write_text(v2)
+    api.delayed = True
+    assert [run().sync_ok for _ in range(4)] == [False] * 4
+    assert api.posted == 2
+
+
+def test_v1_trace_with_fewer_stored_spans_is_not_posted_again(tmp_path):
+    api = StoringApi()
+    job = read_job(write_job(tmp_path, [{"task": "a", "traj": traj([0.1], 0.1)}]))
+    state = State(tmp_path / "st", api.host, api.fingerprint, job.id)
+    import_job(job, build_plan(job), api, state, wait_seconds=0.0)
+    for trial_state in next(iter(state.data["partitions"].values()))["trials"].values():
+        del trial_state["trace_spans"]  # as an earlier release saved it
+    state.save()
+    api.stored.popitem()
+    assert not import_job(job, build_plan(job), api, state, wait_seconds=0.0).sync_ok
+    assert api.posted == 1
 
 
 def test_concurrent_imports_post_once_even_when_first_reply_is_lost(tmp_path, monkeypatch):

@@ -347,7 +347,8 @@ def _import_locked(
                 pr.cost_cases[b.cost_case] = pr.cost_cases.get(b.cost_case, 0) + 1
                 trial_state = st["trials"][tp.trial.uuid]
                 if trial_state.get("trace_posted") and b.trace_id != retry_unconfirmed_trace:
-                    if not _is_outdated(client, b, trial_state.get("trace_spans")):
+                    posted_spans = trial_state.get("trace_spans")
+                    if not (tp.trial.trajectory_optional and _is_outdated(client, b, posted_spans)):
                         continue
                 elif _already_visible(client, b):
                     continue
