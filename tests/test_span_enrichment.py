@@ -145,3 +145,55 @@ def test_llm_tool_call_output_metrics_nesting_and_error_detection(tmp_path: Path
     assert err_tool.status.code == Status.STATUS_CODE_ERROR
     assert "Error executing tool read_message" in err_tool.status.message
     assert ok_tool.status.code == Status.STATUS_CODE_OK
+
+
+def test_subagent_spans_get_the_same_enrichment(tmp_path: Path) -> None:
+    child = {
+        "trajectory_id": "child",
+        "agent": {"name": "helper", "model_name": "m"},
+        "steps": [
+            {"source": "user", "message": "find it"},
+            {
+                "source": "agent",
+                "message": "",
+                "reasoning_content": "think",
+                "metrics": {"prompt_tokens": 9, "extra": {"cache_creation_input_tokens": 4}},
+                "tool_calls": [{"tool_call_id": "s1", "function_name": "grep", "arguments": {}}],
+                "observation": {"results": [{"source_call_id": "s1", "content": "Error: boom"}]},
+            },
+            {"source": "agent", "message": "not found"},
+        ],
+    }
+    parent = {
+        "agent": {"name": "a", "model_name": "m"},
+        "steps": [
+            {"source": "user", "message": "parent text"},
+            {
+                "source": "agent",
+                "message": "delegate",
+                "tool_calls": [{"tool_call_id": "p1", "function_name": "task", "arguments": {}}],
+                "observation": {
+                    "results": [
+                        {
+                            "source_call_id": "p1",
+                            "content": "ok",
+                            "subagent_trajectory_ref": [{"trajectory_id": "child"}],
+                        }
+                    ]
+                },
+            },
+        ],
+        "subagent_trajectories": [child],
+    }
+    spans = _spans(
+        build_trace(read_job(write_job(tmp_path, [{"task": "t", "traj": parent}])).trials[0])
+    )
+    by_name = {s.name: s for s in spans}
+    _, first, last = [s for s in spans if s.name == "m"]
+    assert by_name["helper"].parent_span_id == by_name["task"].span_id
+    assert by_name["grep"].parent_span_id == first.span_id
+    assert by_name["grep"].status.code == Status.STATUS_CODE_ERROR
+    assert _get(first, TOK_CACHE_WRITE) == 4 and _get(first, "llm.reasoning") == "think"
+    assert "grep" in _get(first, "output.value")
+    history = _get(last, "input.value")
+    assert "find it" in history and "Error: boom" in history and "parent text" not in history

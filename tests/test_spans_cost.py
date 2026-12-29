@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 
 from traceroot_harbor.jobdir import read_job
-from traceroot_harbor.spans import COST, KIND, _get, build_trace
+from traceroot_harbor.spans import COST, KIND, TOK_COMPLETION, TOK_PROMPT, _get, build_trace
 
 from .conftest import traj, write_job
 
@@ -127,3 +127,20 @@ def test_residual_keeps_the_cost_of_a_root_with_duplicated_tokens(tmp_path):
 
     assert built.cost_case == "B-residual"
     assert sorted(_counted(built)) == [0.0, 0.0, 0.2, 0.3]
+
+
+def test_model_calls_without_usage_report_zero_tokens(tmp_path):
+    """Without the zeros the platform estimates tokens from the whole conversation text."""
+    trajectory = traj([None, None], total=None, tokens=False)
+    trajectory["steps"][2]["metrics"] = {"completion_tokens": 3}
+    built = build_trace(_trial(tmp_path, {"task": "a", "traj": trajectory}))
+    silent, reported = [s for s in _spans(built) if _get(s, KIND) == "LLM"]
+    assert (_get(silent, TOK_PROMPT), _get(silent, TOK_COMPLETION)) == (0, 0)
+    assert _get(silent, "harbor.usage_reported") is False
+    assert (_get(reported, TOK_PROMPT), _get(reported, TOK_COMPLETION)) == (None, 3)
+    assert _get(reported, "harbor.usage_reported") is None
+
+    # A root with the only totals keeps them: the zeros do not count as reported usage.
+    trajectory = traj([None], total=None, tokens=False)
+    root = _spans(build_trace(_trial(tmp_path / "b", {"task": "a", "traj": trajectory})))[0]
+    assert (_get(root, TOK_PROMPT), _get(root, TOK_COMPLETION)) == (100, 10)
