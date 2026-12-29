@@ -320,6 +320,15 @@ def test_a_candidates_copied_prefix_is_not_a_merged_winner(tmp_path, parent_in_f
     assert built.cost_case == ("B" if parent_in_file else "none")
 
 
+def test_a_winner_copied_again_by_a_fork_counts_once(tmp_path):
+    won = {"original_trajectory_id": "gone", "original_trajectory_reason": "candidate"}
+    runs = {
+        "main": ({}, [_said("user", "go", 1), _call("won", 2, **won)]),
+        "fork": (_child("fork"), [_call("won", 2, **won), _call("more", 3)]),
+    }
+    assert _sum(build_trace(_trial(tmp_path, runs)), TOK_PROMPT) == 20
+
+
 def test_a_winner_merged_last_gives_the_run_its_output(tmp_path):
     copied = {"original_trajectory_id": "arm", "original_trajectory_reason": "candidate"}
     runs = {
