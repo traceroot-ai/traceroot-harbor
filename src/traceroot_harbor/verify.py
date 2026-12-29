@@ -276,6 +276,7 @@ def verify_job(
                 "saved run uses different case content. Run import first.",
             )
             continue
-        built = {tp.trace_id: build_trace(tp.trial) for tp in part.trials} if check_traces else {}
+        checked = part.trials if check_traces else []
+        built = {tp.trace_id: build_trace(tp.trial).without_request() for tp in checked}
         verify_partition(client, part, run_id, rep, built, wait_seconds)
     return rep

@@ -331,7 +331,7 @@ def _import_locked(
         if not no_traces:
             for tp in part.trials:
                 b = build_trace(tp.trial)
-                built[b.trace_id] = b
+                built[b.trace_id] = b.without_request()
                 pr.warnings += [f"{tp.trial.name}: {w}" for w in b.warnings]
                 pr.cost_cases[b.cost_case] = pr.cost_cases.get(b.cost_case, 0) + 1
                 trial_state = st["trials"][tp.trial.uuid]
