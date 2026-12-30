@@ -1,4 +1,4 @@
-"""Read a Harbor ATIF v2 trajectory file.
+"""Read a Harbor ATIF v2 trajectory file into the neutral trace tree.
 
 One NDJSON file holds several trajectories: the main run, its subagents, and branches the agent
 threw away. The agent under test writes the file, so nothing in it is trusted: sizes are bounded,
@@ -16,14 +16,28 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .fields import as_dict, as_dicts, as_str
+from .fields import (
+    as_count,
+    as_dict,
+    as_dicts,
+    as_number,
+    as_str,
+    json_text,
+    parse_time,
+    tool_arguments,
+    tool_error,
+)
+from .history import History, strip_media
+from .nodes import Context, Kind, Message, Node, Usage
 
 FILE_NAME = "trajectory.atif.jsonl"
 EVENTS_FILE_NAME = "trajectory.atif-e.jsonl"
 MAX_LINE_BYTES = 16 * 1024 * 1024  # the longest line the spec requires readers to accept
 MAX_FILE_BYTES = 128 * 1024 * 1024
 MAX_RECORDS = 50_000  # trajectories, steps and actions, about one span each
-MAX_RUN_DEPTH = 16  # nesting below this depth moves up, so no walk over the tree is deep
+MAX_RUN_DEPTH = 16  # nesting below these depths moves up, so no walk over the tree is deep
+MAX_ACTION_DEPTH = 8
+_V1 = "com.harborframework.v1"  # where a file converted from v1 keeps what v2 has no field for
 
 
 @dataclass
@@ -51,6 +65,7 @@ class Document:
             return True
 
 
+# ---------------------------------------------------------------- file -> document
 def read_document(agent_dir: Path, warnings: list[str]) -> Document | None:
     """Read an agent directory's v2 trajectory file. Every problem becomes a warning.
 
@@ -182,3 +197,399 @@ def _parents_first(runs: dict[str, Run], problems: Counter[str]) -> list[Run]:
                 problems["trajectories are nested too deeply and were moved to the top"] += 1
             queue.append((child, 0 if child.parent is None else depth + 1))
     return list(ordered.values())
+
+
+# ---------------------------------------------------------------- document -> tree
+def read_trajectory(
+    document: Document, seed: str, window: tuple[int, int] = (0, 0), model: str = ""
+) -> Node:
+    """Turn the first run of a document into one tree.
+
+    Args:
+        document: the parsed file. It is not modified.
+        seed: the trial uuid, plus the step index for a multi-step trial.
+        window: the recorded trial start and end in nanoseconds, 0 when unknown.
+        model: the trial's model, for runs that name none. TraceRoot needs one to count tokens.
+
+    Returns:
+        The agent node.
+    """
+    return _Reader(document, seed, window, model).read()
+
+
+class _Reader:
+    def __init__(self, document: Document, seed: str, window: tuple[int, int], model: str) -> None:
+        self._document, self._seed, self._window = document, seed, window
+        self._trial_model = model
+        self._seeds: Counter[str] = Counter()
+
+    def read(self) -> Node:
+        run = self._document.runs[0]
+        model = _model(as_dict(run.record.get("agent"))) or self._trial_model
+        node = self._run_node(run, model)
+        _RunReader(self, run, node, model).read()
+        return node
+
+    def _run_node(self, run: Run, model: str) -> Node:
+        record, agent = run.record, as_dict(run.record.get("agent"))
+        name = _agent_name(run)
+        node = Node("AGENT", f"{self._seed}:root", name)
+        node.input = node.output = ""
+        node.start = self.time(record.get("start_time"))
+        node.end = self.time(record.get("end_time"))
+        node.attrs = {
+            "agent.name": _agent_name(run),
+            "agent.version": as_str(agent.get("version")) or None,
+            "session.id": run.session_id or None,
+            "trajectory.id": run.id,
+            "atif.schema_version": self._document.schema_version,
+            "llm.model_name": model or None,
+            "harbor.trajectory_status": as_str(record.get("status")) or None,
+            "harbor.modified_fields": _changes(agent) + _changes(record) or None,
+        }
+        if isinstance(record.get("error"), dict):
+            node.error = _error_text(record["error"], "failed")
+        for i, tool in enumerate(as_dicts(agent.get("tools"))):
+            node.text_attrs[f"llm.tools.{i}.tool.json_schema"] = json_text(tool)
+        node.usage = _usage(as_dict(record.get("final_metrics")), "total_")
+        return node
+
+    def seed(self, run: Run, suffix: str) -> str:
+        """A seed that is unique in this tree, also when the file repeats an id."""
+        seed = f"{self._seed}:v2:{run.id}:{suffix}"
+        self._seeds[seed] += 1
+        while (n := self._seeds[seed]) > 1:
+            seed = f"{seed}#{n}"
+            self._seeds[seed] += 1
+        return seed
+
+    def time(self, value: Any) -> int:
+        """Nanoseconds inside the trial window. 0 when the value is not a usable time."""
+        parsed = parse_time(value)
+        return self.clamp(int(parsed.timestamp() * 1_000_000_000) if parsed else 0)
+
+    def clamp(self, ns: int) -> int:
+        if not 0 < ns < 2**63:
+            return 0
+        first, last = self._window
+        return min(max(ns, first), last) if first and last >= first else ns
+
+
+class _RunReader:
+    """Reads the steps of one run into its node."""
+
+    def __init__(self, reader: _Reader, run: Run, root: Node, model: str) -> None:
+        self._reader, self._run, self._root, self._model = reader, run, root, model
+        self._history = History()
+        self._messages: dict[int, list[Message]] = {}  # by step id
+        self._tools: dict[str, tuple[Node, int]] = {}  # by action id, with depth
+
+    def read(self) -> None:
+        reader, run, root = self._reader, self._run, self._root
+        prompt = as_str(as_dict(run.record.get("agent")).get("system_instructions"))
+        if prompt:
+            self._history.add(Message("system", prompt))
+        has_turns, turns = sum(s.get("source") == "user" for s in run.steps) > 1, 0
+        turn, seen_user, step_id, clock = root, False, 0, root.start
+        for step in run.steps:
+            number = _int(step.get("step_id"))
+            step_id = step_id + 1 if number is None else number
+            source, text = step.get("source"), _step_text(step)
+            start = reader.time(step.get("start_time")) or clock
+            ends = [step, *as_dicts(step.get("actions"))]
+            end = max(start, *(reader.time(s.get("end_time")) for s in ends))
+            call_end = self._call_end(step, start) or end
+            clock = end = max(end, call_end)
+            root.start = root.start or start
+            if has_turns and (turn is root or (source == "user" and seen_user)):
+                if turn is not root:
+                    turn.end = start
+                turn = self._node("AGENT", f"turn:{turns}", f"turn-{turns}", start, end)
+                turns += 1
+                root.children.append(turn)
+            if source == "user":
+                turn.input = text
+                if not seen_user:
+                    root.input = text
+                seen_user = True
+            elif source == "agent":
+                root.output = turn.output = text
+            self._step(turn, step, step_id, text, start, end, call_end)
+            root.end, turn.end = max(root.end, end), max(turn.end, end)
+            self._remember(step, step_id, text)
+
+    def _call_end(self, step: dict[str, Any], start: int) -> int:
+        """The end of the model call itself, 0 when unknown. The step also covers its tools."""
+        duration = as_number(as_dict(step.get("metrics")).get("duration_ms"))
+        if not start or duration is None or duration < 0:
+            return 0
+        return max(start, self._reader.clamp(start + int(min(duration, 1e12) * 1_000_000)))
+
+    def _node(self, kind: Kind, suffix: str, name: str, start: int, end: int) -> Node:
+        return Node(kind, self._reader.seed(self._run, suffix), name, start, end)
+
+    def _step(
+        self,
+        parent: Node,
+        step: dict[str, Any],
+        step_id: int,
+        text: str,
+        start: int,
+        end: int,
+        call_end: int,
+    ) -> None:
+        source, metrics = step.get("source"), as_dict(step.get("metrics"))
+        compaction = as_dict(step.get("compaction"))
+        failure = None
+        if isinstance(step.get("error"), dict) or step.get("stop_reason") == "errored":
+            failure = _error_text(as_dict(step.get("error")), "errored")
+        if compaction or (failure and source != "agent"):
+            name = "context-management" if compaction else "error"
+            node = self._node("CHAIN", f"chain:{step_id}", name, start, end)
+            node.output, node.error = _summary(compaction) or text, failure
+            facts = {k: v for k, v in compaction.items() if k not in ("summary", "extensions")}
+            node.attrs["context_management.action"] = json_text(facts) if facts else None
+            parent.children.append(node)
+            parent = node
+        # A file converted from v1 marks steps that ran tools without a model call.
+        calls = _int(_v1(step).get("llm_call_count"))
+        if (source == "agent" and calls != 0) or (source != "agent" and metrics):
+            model = _model(step) or self._model
+            node = self._node("LLM", f"llm:{step_id}", model or "llm", start, call_end)
+            node.context = self._history.context()
+            node.output, node.error, node.usage = text, failure, _usage(metrics)
+            node.attrs = {
+                "llm.model_name": model or None,
+                "llm.stop_reason": as_str(step.get("stop_reason")) or None,
+                "metadata.aggregated_llm_calls": calls if (calls or 0) > 1 else None,
+            }
+            if reasoning := _reasoning(step):
+                node.text_attrs["llm.reasoning"] = reasoning
+            if citations := as_dicts(step.get("citations")):
+                node.text_attrs["harbor.citations"] = json_text(citations)
+            parent.children.append(node)
+            parent = node
+        for i, action in enumerate(_actions(step)):
+            self._action(parent, action, f"{step_id}:{i}", start)
+
+    def _action(self, parent: Node, action: dict[str, Any], suffix: str, step_start: int) -> None:
+        start = self._reader.time(action.get("start_time")) or step_start
+        end = max(start, self._reader.time(action.get("end_time")))
+        node = self._node("TOOL", f"tool:{suffix}", _action_name(action), start, end)
+        node.input, node.output = json_text(tool_arguments(action)), _output(action)
+        node.error = _action_error(action, node.output)
+        node.attrs = {
+            "tool.name": node.name,
+            "harbor.approval": _approval(action) or None,
+            "harbor.modified_fields": _changes(action) or None,
+        }
+        depth = 0
+        enclosing = self._tools.get(as_str(action.get("parent_action_id")))
+        if enclosing and enclosing[1] < MAX_ACTION_DEPTH:
+            parent, depth = enclosing[0], enclosing[1] + 1
+        parent.children.append(node)
+        if action_id := as_str(action.get("action_id")):
+            self._tools.setdefault(action_id, (node, depth))
+        if metrics := as_dict(action.get("metrics")):  # the tool called a model itself
+            model = _model(action) or self._model
+            call = self._node("LLM", f"tool-llm:{suffix}", model or "llm", start, end)
+            call.attrs["llm.model_name"] = model or None
+            call.context = Context(
+                [Message("note", "called inside this tool; the file holds only its usage")], 1
+            )
+            call.usage = _usage(metrics)
+            node.children.append(call)
+
+    def _remember(self, step: dict[str, Any], step_id: int, text: str) -> None:
+        """Add what later model calls see of this step."""
+        messages = self._messages.setdefault(step_id, [])
+        if compaction := as_dict(step.get("compaction")):
+            if message := self._compact(compaction, text):
+                messages.append(message)
+            return
+        # Nested actions talk to the action around them, and the model did not ask for internal
+        # ones, so neither is a call it made.
+        actions = [a for a in _actions(step) if not a.get("parent_action_id")]
+        calls = [
+            {"id": as_str(a.get("action_id")), "name": _action_name(a), "arguments": arguments}
+            for a in actions
+            if a.get("type") not in ("internal", "system", "policy")
+            for arguments in [tool_arguments(a)]
+        ]
+        source = step.get("source")
+        # An empty user message still starts a turn.
+        if source == "user" or (source in ("system", "agent") and (text or calls)):
+            role = "assistant" if source == "agent" else source
+            messages.append(self._history.add(Message(role, text, calls)))
+        for action in actions:
+            if output := _output(action):
+                message = Message(
+                    "tool",
+                    output,
+                    tool_call_id=as_str(action.get("action_id")) or None,
+                    name=_action_name(action),
+                )
+                messages.append(self._history.add(message))
+
+    def _compact(self, compaction: dict[str, Any], text: str) -> Message | None:
+        history, boundary = self._history, compaction.get("boundary")
+        summary = _summary(compaction) or text
+        first, last = _int(compaction.get("step_id_start")), _int(compaction.get("step_id_end"))
+        if boundary in ("replace", "truncate") and (first is not None or last is not None):
+            kept = summary if boundary == "replace" else ""
+            dropped = [
+                message
+                for step_id, messages in self._messages.items()
+                if (first or 0) <= step_id and (last is None or step_id <= last)
+                for message in messages
+            ]
+            return history.compact(kept, dropped)
+        if boundary == "replace":
+            return history.compact(summary)
+        if boundary == "truncate":
+            return history.note("an unknown part of the earlier context was trimmed here")
+        if boundary != "append":
+            history.note(f"unknown context change: {as_str(boundary)[:40] or 'not named'}")
+        return history.add(Message("system", summary), in_turn=False) if summary else None
+
+
+# ---------------------------------------------------------------- fields
+def _agent_name(run: Run) -> str:
+    return as_str(as_dict(run.record.get("agent")).get("name")) or "agent"
+
+
+def _model(owner: dict[str, Any]) -> str:
+    return as_str(as_dict(owner.get("model")).get("name"))
+
+
+def _v1(owner: dict[str, Any]) -> dict[str, Any]:
+    return as_dict(as_dict(owner.get("extensions")).get(_V1))
+
+
+def _int(value: Any) -> int | None:
+    """A count. Some JSON writers send 64-bit integers as strings."""
+    if isinstance(value, str) and value.isascii() and value.isdigit() and len(value) < 20:
+        value = int(value)
+    return as_count(value)
+
+
+def _usage(metrics: dict[str, Any], prefix: str = "") -> Usage:
+    """Reported usage. Input includes cache reads and writes, output includes reasoning."""
+    prompt = _int(metrics.get(f"{prefix}input_tokens"))
+    completion = _int(metrics.get(f"{prefix}output_tokens"))
+    known = [n for n in (prompt, completion) if n is not None]
+    return Usage(
+        prompt=prompt,
+        completion=completion,
+        total=sum(known) if prefix and known else None,
+        cache_read=_int(metrics.get(f"{prefix}cache_read_tokens")),
+        cache_write=_int(metrics.get(f"{prefix}cache_write_tokens")),
+        reasoning=_int(metrics.get(f"{prefix}reasoning_tokens")) or None,
+        cost=as_number(metrics.get(f"{prefix}cost_usd")),
+    )
+
+
+def _actions(step: dict[str, Any]) -> list[dict[str, Any]]:
+    """The step's actions in the order the model produced them."""
+    order: dict[str, int] = {}
+    for part in as_dicts(step.get("content")):
+        order.setdefault(as_str(part.get("action_id")), len(order))
+    actions = as_dicts(step.get("actions"))
+    return sorted(actions, key=lambda a: order.get(as_str(a.get("action_id")), len(order)))
+
+
+def _action_name(action: dict[str, Any]) -> str:
+    return as_str(action.get("name")) or "unknown_tool"
+
+
+def _output(action: dict[str, Any]) -> str:
+    text = _parts_text(as_dicts(action.get("output")))
+    return text or _error_text(as_dict(action.get("error")), "")
+
+
+def _action_error(action: dict[str, Any], output: str) -> str | None:
+    if action.get("errored") is True or isinstance(action.get("error"), dict):
+        first = (output.strip().splitlines() or ["tool error"])[0]
+        return _error_text(as_dict(action.get("error")), first)
+    if action.get("errored") is False:
+        return None
+    return tool_error(output)  # not recorded, so read it as v1 does
+
+
+def _error_text(error: dict[str, Any], default: str) -> str:
+    return (as_str(error.get("message")) or as_str(error.get("code")) or default)[:300]
+
+
+def _approval(action: dict[str, Any]) -> str:
+    approval = as_dict(action.get("approval"))
+    if not (decision := as_str(approval.get("decision"))):
+        return ""
+    by, reason = as_str(approval.get("authority")), as_str(approval.get("reason"))
+    return decision + (f" by {by}" if by else "") + (f": {reason[:300]}" if reason else "")
+
+
+def _step_text(step: dict[str, Any]) -> str:
+    known = {as_str(a.get("action_id")) for a in as_dicts(step.get("actions"))}
+    return _parts_text(as_dicts(step.get("content")), known) + _changes(step)
+
+
+def _parts_text(parts: list[dict[str, Any]], actions: set[str] | None = None) -> str:
+    """Content parts as plain text. Media and stored content become a short note."""
+    out: list[str] = []
+    gap = False
+    for part in parts:
+        text = _part_text(part)
+        if (action := as_str(part.get("action_id"))) and action not in (actions or ()):
+            text += f"[action {action[:100]}: not in the file]"
+        text += _changes(part) if not isinstance(part.get("reasoning"), dict) else ""
+        if text and gap and out:
+            out.append("\n")
+        gap = not text or gap and not out
+        out += [text] if text else []
+    return strip_media("".join(out))
+
+
+def _summary(compaction: dict[str, Any]) -> str:
+    return strip_media(as_str(compaction.get("summary")))
+
+
+def _part_text(part: dict[str, Any]) -> str:
+    if isinstance(text := part.get("text"), str):
+        return text
+    if isinstance(data := part.get("data"), dict):
+        return json_text(data)
+    if isinstance(part.get("source"), dict):
+        return f"[{as_str(part.get('type'))[:40] or 'media'}: {_where(part['source'])}]"
+    return ""
+
+
+def _reasoning(step: dict[str, Any]) -> str:
+    texts = (
+        as_str(as_dict(part.get("reasoning")).get("text")) + _changes(part)
+        for part in as_dicts(step.get("content"))
+        if isinstance(part.get("reasoning"), dict)
+    )
+    return "\n\n".join(text for text in texts if text.strip())
+
+
+def _where(blob: dict[str, Any]) -> str:
+    """Names a stored blob. It is never opened: the agent chose where it points."""
+    where = as_str(blob.get("uri")) or as_str(blob.get("digest")) or "unknown"
+    return "inline data left out" if where.startswith("data:") else where[:300]
+
+
+def _changes(owner: dict[str, Any]) -> str:
+    """Notes for fields the writer shortened, stored elsewhere or redacted."""
+    notes = ""
+    for key, change in list(as_dict(owner.get("modified_fields")).items())[:20]:
+        cut, redactions = as_dict(change).get("truncation"), as_dict(change).get("redactions")
+        if isinstance(cut, dict):
+            size, blob = _int(cut.get("original_bytes")), as_dict(cut.get("blob"))
+            notes += f"[{key[:100]} was shortened in the file"
+            notes += f" from {size} bytes" if size is not None else ""
+            notes += f"; the full content is stored at {_where(blob)}]" if blob else "]"
+        if redactions:
+            reasons = sorted({as_str(r.get("reason")) for r in as_dicts(redactions)} - {""})
+            notes += f"[{key[:100]} was redacted in the file"
+            notes += f": {', '.join(reasons)[:100]}]" if reasons else "]"
+    return notes
