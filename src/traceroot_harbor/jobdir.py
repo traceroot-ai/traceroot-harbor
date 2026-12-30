@@ -57,6 +57,8 @@ class Trial:
     environment_type: str | None = None
     mcp_servers: tuple[str, ...] = ()
     external_links: dict[str, str] = field(default_factory=dict)
+    # Files next to a step trajectory that already embeds its subagents. They are not read.
+    ignored_step_files: int = 0
 
     @property
     def exception_types(self) -> list[str]:
@@ -208,10 +210,11 @@ def _read_trajectories(
 
 def _read_step_trajectories(
     trial_dir: Path, step_results: Any, resumes: bool, warnings: list[str]
-) -> list[tuple[int, str, dict[str, Any]]]:
+) -> tuple[list[tuple[int, str, dict[str, Any]]], int]:
     if not isinstance(step_results, list):
-        return []
+        return [], 0
     trajectories: list[tuple[int, str, dict[str, Any]]] = []
+    ignored: list[int] = []
     for index, step in enumerate(step_results, start=1):
         name = _obj(step).get("step_name")
         if not isinstance(name, str) or name in {"", ".", ".."} or "/" in name or "\\" in name:
@@ -228,6 +231,7 @@ def _read_step_trajectories(
         trajectory, subs = _read_trajectories(agent_dir, warnings)
         if not trajectory:
             continue
+        extra = count_not_embedded(trajectory, subs)
         if subs and not trajectory.get("subagent_trajectories"):
             trajectory["subagent_trajectories"] = subs
         if resumes and trajectories:
@@ -236,9 +240,19 @@ def _read_step_trajectories(
                 # Harbor can save cumulative snapshots of a resumed session.
                 # The latest snapshot already contains the previous model calls.
                 trajectories[-1] = (previous_index, previous_name, trajectory)
+                ignored[-1] = extra
                 continue
         trajectories.append((index, name, trajectory))
-    return trajectories
+        ignored.append(extra)
+    return trajectories, sum(ignored)
+
+
+def count_not_embedded(trajectory: dict[str, Any], files: list[dict[str, Any]]) -> int:
+    """How many subagent files are ignored because the trajectory embeds others."""
+    embedded = trajectory.get("subagent_trajectories")
+    if not embedded:
+        return 0
+    return sum(not isinstance(embedded, list) or f not in embedded for f in files)
 
 
 def _extends_session(previous: dict[str, Any], current: dict[str, Any]) -> bool:
@@ -417,7 +431,7 @@ def _trial_from(
     env_cfg = _obj(_obj(raw.get("config")).get("environment"))
     env_type_raw = env_cfg.get("type")
     environment_type = env_type_raw if isinstance(env_type_raw, str) and env_type_raw else None
-    step_trajectories = _read_step_trajectories(
+    step_trajectories, ignored_step_files = _read_step_trajectories(
         trial_dir, raw.get("step_results"), agent_cfg.get("resume_trajectory") is True, warnings
     )
     task_name = str(raw.get("task_name") or "")
@@ -458,6 +472,7 @@ def _trial_from(
         environment_type=environment_type,
         mcp_servers=_read_mcp_server_names(raw, task_lock),
         external_links=_read_external_links(trial_dir, raw),
+        ignored_step_files=ignored_step_files,
     )
 
 

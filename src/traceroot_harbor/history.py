@@ -1,6 +1,6 @@
 """The conversation each model call saw, and its JSON text within a size limit.
 
-``History`` records it and ``InputWriter`` turns it into text.
+Trajectory readers write to ``History``. The span builder reads through ``InputWriter``.
 """
 
 from __future__ import annotations
@@ -98,6 +98,7 @@ class Level:
     history: int | None = None  # bytes of history per model call
     content: int | None = None  # bytes of one message, tool result or other content
     floor: int = 0  # 0 for a larger level, else what the floors are divided by
+    purpose: str = "fit the upload limit"  # why anything is left out
 
     def cap(self, floor: int) -> int | None:
         """The byte limit of a content attribute with this floor."""
@@ -118,7 +119,7 @@ class Level:
             parts.append(f"model inputs keep the newest {self.history} bytes of history")
         if self.content is not None:
             parts.append(f"single contents over {self.content} bytes are cut in the middle")
-        return "trace shortened to fit the upload limit: " + ", ".join(parts) if parts else None
+        return f"trace shortened to {self.purpose}: " + ", ".join(parts) if parts else None
 
 
 HISTORY_CAPS = [2**n for n in range(22, 9, -1)]  # 4 MiB down to 1 KiB
@@ -265,15 +266,20 @@ class _Lines:
 class InputWriter:
     """Model inputs at one level. Every message is serialized once, a call joins a slice."""
 
-    def __init__(self, level: Level, full: InputWriter | None = None) -> None:
+    def __init__(
+        self, level: Level, full: InputWriter | None = None, whole: Collection[int] = ()
+    ) -> None:
         self._level = level
         self._full = full  # reuses the text of messages that need no cut
+        self._whole = whole  # ids of contexts that this level does not shorten
         self._texts: dict[int, tuple[str, int]] = {}
         self._lists: dict[int, _Lines] = {}
         self._turns: dict[tuple[int, int], str] = {}
 
     def size(self, context: Context) -> int:
         """The exact size of ``text(context)``, or slightly more when messages are left out."""
+        if self._full and id(context) in self._whole:
+            return self._full.size(context)
         if self._level.floor:
             return size(self._turn_text(context))
         lines, cut = self._lines(context), self._cut(context)
@@ -282,12 +288,14 @@ class InputWriter:
 
     def text(self, context: Context) -> str:
         """The JSON array of messages the call saw. Pinned and newest messages are kept."""
+        if self._full and id(context) in self._whole:
+            return self._full.text(context)
         if self._level.floor:
             return self._turn_text(context)
         lines, cut = self._lines(context), self._cut(context)
         kept = [lines.texts[i] for i in lines.pinned if i < cut]
         if left_out := cut - len(kept):
-            note = f"{left_out} earlier messages left out to fit the upload size limit"
+            note = f"{left_out} earlier messages left out to {self._level.purpose}"
             kept.append(_dump({"role": "note", "content": note}))
         return "[" + ", ".join(kept + lines.texts[cut : context.length]) + "]"
 
@@ -317,7 +325,7 @@ class InputWriter:
         if known is None:
             cap = self._level.content
             if (history := self._level.history) is not None:
-                # One message must not use up the whole cap. It is complete on its own span.
+                # One message must not use up the whole cap. Most are complete on their own span.
                 share = max(history, _PINNED_FLOOR) if message.pinned else history // 2
                 cap = min(share, cap or share)
             known = self._full._message(message) if self._full else None
