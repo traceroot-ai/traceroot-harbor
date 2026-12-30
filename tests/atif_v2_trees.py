@@ -33,6 +33,10 @@ def _action(action_id, output="ok", **extra):
     return {**body, "output": [{"text": output}], **extra}
 
 
+def _child(reason, **extra):
+    return {"parent_trajectory_id": "main", "parent_reason": reason, **extra}
+
+
 def _tree(directory, runs):
     """The tree of a file, read as for a trial that ran 30 seconds with the model ``m``."""
     directory.mkdir(exist_ok=True)
@@ -71,5 +75,8 @@ def _input(root, output):
 
 
 def _tokens(root):
-    """The prompt tokens of the model calls."""
-    return sum(n.usage.prompt or 0 for n in _nodes(root) if n.kind == "LLM")
+    """The prompt tokens of the model calls, without the branches the agent threw away."""
+    if root.discarded:
+        return 0
+    own = root.usage.prompt or 0 if root.kind == "LLM" else 0
+    return own + sum(_tokens(child) for child in root.children)
