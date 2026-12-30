@@ -1,6 +1,7 @@
-"""A neutral trace tree, whatever format a trajectory was recorded in.
+"""The neutral trace tree between trajectory readers and the span builder.
 
-Nodes always hold the complete recorded content. Size limits apply when a node is sent.
+A reader turns one trajectory format into nodes. The builder turns nodes into spans and is the
+only place that applies size limits, so nodes always hold the complete recorded content.
 """
 
 from __future__ import annotations

@@ -7,12 +7,11 @@ requires-python = ">=3.12"
 license = { text = "Apache-2.0" }
 dependencies = [
     "httpx>=0.28.1",
-    "harbor-atif2otel>=0.1.1",
     "opentelemetry-proto>=1.42.1",
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10", "respx>=0.21"]
+dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10", "respx>=0.21", "harbor-atif2otel==0.1.1"]
 
 [project.scripts]
 traceroot-harbor = "traceroot_harbor.cli:main"

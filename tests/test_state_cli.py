@@ -12,7 +12,7 @@ from unittest.mock import Mock, call
 
 import pytest
 
-from traceroot_harbor import cli, importer, upload
+from traceroot_harbor import cli, importer, upload, verify
 from traceroot_harbor.client import ApiError
 from traceroot_harbor.jobdir import read_job
 from traceroot_harbor.plan import build_plan
@@ -184,6 +184,29 @@ def test_plugin_imports_finished_job_and_cli_reuses_it(monkeypatch, tmp_path, ca
     saved = json.loads(capsys.readouterr().out)
     assert [run["run_id"] for run in saved["evaluation"].values()] == ["r1"]
     assert len(api.results) == api.posted == 1
+
+
+def test_import_warnings_are_shown_and_requests_released(monkeypatch, tmp_path, capsys, caplog):
+    monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "state"))
+    job = _job(tmp_path)
+    api = FakeApi()
+    monkeypatch.setattr(importer, "connect", lambda: api)
+    held = []
+    for module, name in ((upload, "wait_for_traces"), (verify, "verify_partition")):
+        original = getattr(module, name)
+
+        def spy(*args, _original=original, **kwargs):
+            held.extend(next(a for a in args if isinstance(a, dict)).values())
+            return _original(*args, **kwargs)
+
+        monkeypatch.setattr(module, name, spy)
+
+    assert cli.main(["import", str(job), "--wait", "0"]) == 0
+    captured = capsys.readouterr()
+    assert "warning: a__0: no trajectory" in captured.err and "no trajectory" not in captured.out
+    assert [(b.span_count, b.request.ByteSize()) for b in held] == [(1, 0)] * 2
+    _finish_plugin_job(job, None)
+    assert "TraceRoot import: a__0: no trajectory" in caplog.text
 
 
 def test_plugin_pending_trace_can_be_confirmed_by_cli(monkeypatch, tmp_path, caplog):
