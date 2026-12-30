@@ -312,6 +312,9 @@ class _Reader:
             node.error = _error_text(record["error"], "failed")
         for i, tool in enumerate(as_dicts(agent.get("tools"))):
             node.text_attrs[f"llm.tools.{i}.tool.json_schema"] = json_text(tool)
+        # Totals of a native v2 run cover its own steps. Some v1 agents add their subagents, and
+        # the upgrade to v2 copies such totals unchanged.
+        node.own_usage = not _v1(record)
         if not any(self.is_copied(run, s) for s in run.steps):  # else the totals repeat other calls
             node.usage = _usage(as_dict(record.get("final_metrics")), "total_")
         return node

@@ -11,6 +11,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, call
 
 import pytest
+from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
 
 from traceroot_harbor import cli, importer, upload, verify
 from traceroot_harbor.client import ApiError
@@ -22,7 +23,7 @@ from traceroot_harbor.state import State, StateBusyError
 from traceroot_harbor.upload import MAX_VERSION_CHANGES, ImportLimitError, import_job
 from traceroot_harbor.verify import DATA, SYNC, VerifyReport, verify_job, verify_partition
 
-from .conftest import traj, write_job
+from .conftest import traj, v2_file, write_job
 
 
 @pytest.mark.parametrize(
@@ -459,6 +460,104 @@ def test_missing_trace_is_posted_once_and_marked(tmp_path):
         t.get("trace_posted")
         for t in next(iter(state.data["partitions"].values()))["trials"].values()
     )
+
+
+class StoringApi(FakeApi):
+    """Stores spans by id like the platform, so a stale span would stay visible."""
+
+    def __init__(self):
+        super().__init__()
+        self.stored: dict[bytes, object] = {}
+        self.arrived = True
+        self.delayed = False  # accepts posts, but they are not readable yet
+
+    def post_traces(self, payload):
+        super().post_traces(payload)
+        if self.delayed:
+            return
+        for resource in ExportTraceServiceRequest.FromString(payload).resource_spans:
+            for scope in resource.scope_spans:
+                self.stored |= {s.span_id: s for s in scope.spans}
+
+    def get_trace(self, tid):
+        if not self.stored or not self.arrived:
+            return None
+        return {"spans": [{"span_id": i.hex()} for i in self.stored]}
+
+
+@pytest.mark.parametrize("state_kept", [True, False])
+def test_trial_imported_before_its_format_was_read_gets_the_full_trace(tmp_path, state_kept):
+    steps = [
+        {"step_id": 1, "source": "user", "content": [{"text": "go"}]},
+        {"step_id": 2, "source": "agent", "actions": [{"action_id": "a", "name": "bash"}]},
+    ]
+    job_dir = write_job(tmp_path, [{"task": "a", "cost": 0.5, "rewards": {"reward": 1}}])
+    result = job_dir / "a__0" / "result.json"
+    window = {"started_at": "2026-01-01T00:00:01Z", "finished_at": "2026-01-01T00:00:09Z"}
+    phases = dict.fromkeys(("environment_setup", "agent_execution", "verifier"), window)
+    result.write_text(json.dumps({**json.loads(result.read_text()), **phases}))
+    api = StoringApi()
+
+    def run(state_dir):
+        job = read_job(job_dir)
+        state = State(tmp_path / state_dir, api.host, api.fingerprint, job.id)
+        return import_job(job, build_plan(job), api, state, wait_seconds=0.0), state
+
+    _, state = run("st")  # the earlier release: no trajectory, and no span count in the state
+    for trial_state in next(iter(state.data["partitions"].values()))["trials"].values():
+        del trial_state["trace_spans"]
+    state.save()
+    fallback_ids = set(api.stored)
+    v2 = v2_file({"main": ({}, steps)})
+    (job_dir / "a__0" / "agent" / "trajectory.atif.jsonl").write_text(v2)
+
+    if state_kept:  # the old post may still be in flight, so it must not be doubled
+        api.arrived = False
+        assert not run("st")[0].sync_ok
+        assert api.posted == 1
+        api.arrived = True
+
+    state_dir = "st" if state_kept else "new"
+    assert run(state_dir)[0].sync_ok
+    assert api.posted == 2
+    planned = build_trace(read_job(job_dir).trials[0]).request.resource_spans[0].scope_spans[0]
+    assert set(api.stored) == {s.span_id for s in planned.spans} > fallback_ids
+    costs = [a.value.double_value for s in api.stored.values() for a in s.attributes
+             if a.key == "llm.cost.total"]  # fmt: skip
+    assert sum(costs) == 0.5
+
+    assert run(state_dir)[0].sync_ok
+    assert api.posted == 2
+
+
+def test_replacing_post_in_flight_is_not_doubled(tmp_path):
+    job_dir = write_job(tmp_path, [{"task": "a", "cost": 0.5}])
+    api = StoringApi()
+
+    def run():
+        job = read_job(job_dir)
+        state = State(tmp_path / "st", api.host, api.fingerprint, job.id)
+        return import_job(job, build_plan(job), api, state, wait_seconds=0.0)
+
+    assert run().sync_ok
+    v2 = v2_file({"main": ({}, [{"step_id": 1, "source": "agent"}])})
+    (job_dir / "a__0" / "agent" / "trajectory.atif.jsonl").write_text(v2)
+    api.delayed = True
+    assert [run().sync_ok for _ in range(4)] == [False] * 4
+    assert api.posted == 2
+
+
+def test_v1_trace_with_fewer_stored_spans_is_not_posted_again(tmp_path):
+    api = StoringApi()
+    job = read_job(write_job(tmp_path, [{"task": "a", "traj": traj([0.1], 0.1)}]))
+    state = State(tmp_path / "st", api.host, api.fingerprint, job.id)
+    import_job(job, build_plan(job), api, state, wait_seconds=0.0)
+    for trial_state in next(iter(state.data["partitions"].values()))["trials"].values():
+        del trial_state["trace_spans"]  # as an earlier release saved it
+    state.save()
+    api.stored.popitem()
+    assert not import_job(job, build_plan(job), api, state, wait_seconds=0.0).sync_ok
+    assert api.posted == 1
 
 
 def test_concurrent_imports_post_once_even_when_first_reply_is_lost(tmp_path, monkeypatch):

@@ -11,7 +11,14 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "ruff>=0.6", "mypy>=1.10", "respx>=0.21", "harbor-atif2otel==0.1.1"]
+dev = [
+    "pytest>=8",
+    "ruff>=0.6",
+    "mypy>=1.10",
+    "respx>=0.21",
+    "harbor-atif2otel==0.1.1",
+    "atif[pydantic]>=2.0,<2.1",
+]
 
 [project.scripts]
 traceroot-harbor = "traceroot_harbor.cli:main"

@@ -127,4 +127,6 @@ def write_job(
         (d / "result.json").write_text(json.dumps(raw))
         if t.get("traj"):
             (d / "agent" / "trajectory.json").write_text(json.dumps(t["traj"]))
+        if t.get("v2"):
+            (d / "agent" / "trajectory.atif.jsonl").write_text(t["v2"])
     return job
