@@ -8,7 +8,6 @@ so the usage must be normalized before it is sent.
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -20,9 +19,20 @@ from opentelemetry.proto.resource.v1.resource_pb2 import Resource
 from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span, Status
 
 from .atif_v1 import read_trajectory
+from .history import (
+    CONTENT_CAPS,
+    FLOORS,
+    HISTORY_CAPS,
+    MODEL_FLOOR,
+    TOOL_FLOOR,
+    InputWriter,
+    Level,
+    shorten_json,
+    size,
+)
 from .ids import trace_id_hex
-from .jobdir import Trial
-from .nodes import Node, span_id
+from .jobdir import Trial, count_not_embedded
+from .nodes import Context, Node, span_id
 
 COST = "llm.cost.total"
 TOK_PROMPT = "llm.token_count.prompt"
@@ -36,8 +46,11 @@ KIND = "openinference.span.kind"
 OP = "gen_ai.operation.name"
 TOKEN_KEYS = (TOK_PROMPT, TOK_COMPLETION, TOK_TOTAL, TOK_CACHE, TOK_CACHE_WRITE)
 COST_TOLERANCE = 1e-7
+REQUEST_LIMIT_BYTES = 16 * 1024 * 1024  # the import refuses a job with a larger trace
+TARGET_REQUEST_BYTES = 15 * 1024 * 1024
+# Every model call repeats the conversation so far, so a long trial stores mostly repeated history.
+REPEATED_HISTORY_BYTES = 4 * 1024 * 1024
 _MAX_ATTR_CHARS = 10240
-_MAX_TOOL_BYTES = 2048
 # Harbor's verifier exceptions whose names do not contain "verifier" (harbor/verifier/verifier.py).
 _VERIFIER_EXCEPTION_TYPES = frozenset(
     {"AddTestsDirError", "RewardFileNotFoundError", "RewardFileEmptyError"}
@@ -277,83 +290,91 @@ def _fallback(trial: Trial) -> Node:
     return node
 
 
-def _read(trial: Trial) -> Node:
+def _read(trial: Trial) -> tuple[Node, list[str]]:
     """The trial's trajectories as one tree. Step trajectories share one trial root."""
     if trial.step_trajectories:
-        root = _trial_node(trial)
+        root, unreferenced = _trial_node(trial), trial.ignored_step_files
         for index, name, trajectory in trial.step_trajectories:
-            node, _ = read_trajectory(trajectory, f"{trial.uuid}:step:{index}")
+            node, count = read_trajectory(trajectory, f"{trial.uuid}:step:{index}")
             node.name = name
             node.attrs["harbor.step_index"] = index
             root.children.append(node)
-        return root
-    trajectory, siblings = trial.trajectory or {}, trial.subagent_trajectories
-    if siblings and not trajectory.get("subagent_trajectories"):
-        trajectory = {**trajectory, "subagent_trajectories": siblings}
-    return read_trajectory(trajectory, trial.uuid)[0]
+            unreferenced += count
+    else:
+        trajectory, siblings = trial.trajectory or {}, trial.subagent_trajectories
+        ignored = count_not_embedded(trajectory, siblings)
+        if siblings and not trajectory.get("subagent_trajectories"):
+            trajectory = {**trajectory, "subagent_trajectories": siblings}
+        root, unreferenced = read_trajectory(trajectory, trial.uuid)
+        unreferenced += ignored
+    warning = (
+        f"{unreferenced} recorded trajectories (subagent, continuation or summarization) are not "
+        "referenced by a tool result and were left out of the trace"
+    )
+    return root, [warning] if unreferenced else []
+
+
+@dataclass
+class _Content:
+    key: str
+    text: str
+    floor: int  # bytes always sent. 0 leaves the attribute out of the smallest trace
+    size: int = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.size = size(self.text)
 
 
 @dataclass
 class _Planned:
-    """A node with its place in the trace and its content."""
+    """A node with its place in the trace and its content, before a level is chosen."""
 
     node: Node
     parent: bytes
     nested: bool  # inside a tool call, so in a subagent
-    contents: list[tuple[str, str]]
+    contents: list[_Content]
 
 
 def _plan(root: Node) -> list[_Planned]:
     planned: list[_Planned] = []
-    stack: list[tuple[Node, Node | None, bytes, bool]] = [(root, None, b"", False)]
+    stack: list[tuple[Node, Node | None, bool]] = [(root, None, False)]
     while stack:
-        node, parent, parent_id, nested = stack.pop()
-        planned.append(_Planned(node, parent_id, nested, list(_contents(node, parent, nested))))
+        node, parent, nested = stack.pop()
+        contents = _contents(node, parent, nested)
+        parent_id = span_id(parent.seed) if parent else b""
+        planned.append(_Planned(node, parent_id, nested, contents))
         inside = nested or node.kind == "TOOL"
-        for child in reversed(node.children):
-            # Tool calls of a subagent have always been next to the model call, not below it.
-            beside = nested and node.kind == "LLM"
-            stack.append((child, node, parent_id if beside else span_id(node.seed), inside))
+        stack.extend((child, node, inside) for child in reversed(node.children))
     return planned
 
 
-def _contents(node: Node, parent: Node | None, nested: bool) -> Iterator[tuple[str, str]]:
-    """The content attributes, cut and escaped as in the traces that are already imported."""
+def _contents(node: Node, parent: Node | None, nested: bool) -> list[_Content]:
+    """The attributes a size limit applies to. The floors are what earlier releases sent, so a
+    trial that fit the request limit then still fits."""
+    floor = TOOL_FLOOR if node.kind == "TOOL" else MODEL_FLOOR
     is_turn = node.kind == "AGENT" and parent is not None and parent.kind == "AGENT"
     if node.kind == "CHAIN" or (is_turn and "harbor.step_index" not in node.attrs):
-        return
-    limit = _MAX_TOOL_BYTES if node.kind == "TOOL" else _MAX_ATTR_CHARS
-    text = node.input or ""
-    if node.context:
-        turn = node.context.turn[: node.context.turn_length]
-        text = json.dumps([{"role": m.role, "content": m.content} for m in turn])
-    yield "input.value", _cut(_ascii(text) if node.kind == "TOOL" else text, limit)
-    tools = [c for c in node.children if c.kind == "TOOL"]
-    if node.kind == "LLM" and not node.output and tools and not nested:
-        yield "output.value", _tool_calls_text(tools)[:_MAX_ATTR_CHARS]
-    elif node.output is not None:
-        yield "output.value", _cut(node.output, limit)
+        floor = 0
+    output, output_floor = node.output, floor
+    if node.kind == "LLM" and not output:
+        tools = [c for c in node.children if c.kind == "TOOL"]
+        if tools:
+            output = _tool_calls_text(tools)
+            output_floor = 0 if nested else floor
+    contents = []
+    if node.input is not None:
+        contents.append(_Content("input.value", node.input, floor))
+    if output is not None:
+        contents.append(_Content("output.value", output, output_floor))
     for key, text in node.text_attrs.items():
         if key.startswith("llm.tools."):
-            yield key, _cut(_ascii(text), _MAX_TOOL_BYTES)
+            attr_floor = TOOL_FLOOR
         elif key == "llm.reasoning":
-            yield "metadata.reasoning_content", _cut(text, limit)
-            if not nested:
-                yield key, text[:_MAX_ATTR_CHARS]
-
-
-def _ascii(text: str) -> str:
-    if text[:1] != "{":
-        return text
-    return re.sub(r"[^ -~]+", lambda m: json.dumps(m[0])[1:-1], text)
-
-
-def _cut(text: str, limit: int) -> str:
-    raw = text.encode("utf-8", "replace")
-    if len(raw) <= limit:
-        return text
-    suffix = "...[truncated]"
-    return raw[: limit - len(suffix)].decode("utf-8", "ignore") + suffix
+            attr_floor = MODEL_FLOOR
+        else:
+            attr_floor = 0
+        contents.append(_Content(key, text, attr_floor))
+    return contents
 
 
 def _tool_calls_text(tools: list[Node]) -> str:
@@ -368,11 +389,89 @@ def _tool_calls_text(tools: list[Node]) -> str:
     return json.dumps(items, ensure_ascii=False)
 
 
-def _span(planned: _Planned, trace_id: bytes) -> Span:
+def _cap_repeated_history(contexts: list[Context], full: InputWriter) -> tuple[Level, InputWriter]:
+    """The largest history level that holds a trial's repeated history under the cap.
+
+    Repeated history is all model inputs minus one copy of each conversation. The first input of a
+    conversation is that copy and stays whole, because the system prompt is on no other span. The
+    cap is soft: pinned messages can keep a trial over it at the smallest level, which is then used.
+    """
+    conversations: dict[int, int] = {}  # by message list
+    owners: dict[int, int] = {}  # by message: a list that shares one continues that conversation
+    first: dict[int, Context] = {}
+    for context in contexts:
+        if (key := id(context.messages)) in conversations:
+            continue
+        own = [id(m) for m in context.messages if not m.pinned]
+        conversation = next((owners[m] for m in own if m in owners), key)
+        conversations[key] = conversation
+        first.setdefault(conversation, context)
+        for m in own:
+            owners.setdefault(m, conversation)
+    whole = {id(context) for context in first.values()}
+
+    def repeated(writer: InputWriter) -> int:
+        total, largest = 0, dict.fromkeys(first, 0)
+        for context in contexts:
+            length, conversation = writer.size(context), conversations[id(context.messages)]
+            total += length
+            largest[conversation] = max(largest[conversation], length)
+        return total - sum(largest.values())
+
+    level, writer = Level(), full
+    purpose = f"limit repeated history to {REPEATED_HISTORY_BYTES} bytes per trial"
+    for cap in HISTORY_CAPS:
+        if repeated(writer) <= REPEATED_HISTORY_BYTES:
+            break
+        level = Level(cap, purpose=purpose)
+        writer = InputWriter(level, full, whole)
+    return level, writer
+
+
+def _levels(planned: list[_Planned]) -> Iterator[tuple[Level, InputWriter]]:
+    """The levels that should fit, from complete to smallest. Sizes are added up before anything
+    is built, because complete histories of a long run can take gigabytes."""
+
+    def fits(level: Level, writer: InputWriter) -> bool:
+        total = 0
+        for p in planned:
+            total += 300  # ids, times, names, usage
+            for content in p.contents:
+                cap = level.cap(content.floor)
+                total += 40 + (content.size if cap is None else min(content.size, cap))
+            if p.node.context:
+                total += 40 + writer.size(p.node.context)
+        return total <= TARGET_REQUEST_BYTES
+
+    full = InputWriter(Level())
+    contexts = [p.node.context for p in planned if p.node.context]
+    capped, writer = _cap_repeated_history(contexts, full)
+    if fits(capped, writer):
+        yield capped, writer
+    history_caps, purpose = HISTORY_CAPS, Level.purpose
+    if capped.history:
+        history_caps = [cap for cap in HISTORY_CAPS if cap <= capped.history]
+        purpose += f" and to {capped.purpose}"
+    # Shrink the history first: a message it loses is still complete on its own span.
+    for content_cap in (None, *CONTENT_CAPS):
+        smallest = Level(history_caps[-1], content_cap)
+        if not fits(smallest, InputWriter(smallest, full)):
+            continue
+        for history_cap in history_caps:
+            level = Level(history_cap, content_cap, purpose=purpose)
+            writer = InputWriter(level, full)
+            if fits(level, writer):
+                yield level, writer
+    for divisor in FLOORS:
+        yield Level(floor=divisor), InputWriter(Level(floor=divisor))
+
+
+def _span(planned: _Planned, trace_id: bytes, level: Level, writer: InputWriter) -> Span:
     node, usage = planned.node, planned.node.usage
     status = Status(code=Status.STATUS_CODE_OK)
-    if node.error is not None and not planned.nested:
-        status = Status(code=Status.STATUS_CODE_ERROR, message=_clean(node.error))
+    if node.error is not None:
+        message = "" if level.floor and planned.nested else _clean(node.error)
+        status = Status(code=Status.STATUS_CODE_ERROR, message=message)
     span = Span(
         trace_id=trace_id,
         span_id=span_id(node.seed),
@@ -391,17 +490,19 @@ def _span(planned: _Planned, trace_id: bytes) -> Span:
         (TOK_COMPLETION, usage.completion),
         (TOK_TOTAL, usage.total),
         (TOK_CACHE, usage.cache_read),
+        (TOK_CACHE_WRITE, usage.cache_write),
+        (TOK_CACHE_WRITE_1H, usage.cache_write_1h),
+        (TOK_REASONING, usage.reasoning),
         (COST, usage.cost),
     ):
         _add(span, key, value)
-    if not planned.nested:  # never sent for subagents
-        _add(span, TOK_CACHE_WRITE, usage.cache_write)
-        _add(span, TOK_CACHE_WRITE_1H, usage.cache_write_1h)
-        _add(span, TOK_REASONING, usage.reasoning)
-    else:
-        _remove(span, "llm.stop_reason")
-    for key, text in planned.contents:
-        _add(span, key, text)
+    if node.context is not None:
+        _add(span, "input.value", writer.text(node.context))
+    for content in planned.contents:
+        cap = level.cap(content.floor)
+        if cap != 0:
+            text = content.text if cap is None else shorten_json(content.text, cap)
+            _add(span, content.key, text)
     return span
 
 
@@ -414,16 +515,42 @@ def build_trace(trial: Trial) -> BuiltTrace:
     Returns:
         The request, trace id, span count, cost total and cost case.
     """
-    warnings: list[str] = []
-    case = "none"
+    problem = "no trajectory"
     if trial.step_trajectories or trial.trajectory:
-        root_node = _read(trial)
-    else:
-        root_node = _fallback(trial)
-        case = "fallback"
-        warnings.append("no trajectory: minimal trace carries the trial's recorded usage")
+        try:
+            root, warnings = _read(trial)
+            return _fit_request(trial, root, "none", warnings)
+        except Exception as exc:  # noqa: BLE001  the agent wrote it, it must not stop the job
+            problem = f"trajectory could not be converted ({type(exc).__name__})"
+    warning = f"{problem}: minimal trace carries the trial's recorded usage"
+    return _fit_request(trial, _fallback(trial), "fallback", [warning])
+
+
+def _fit_request(trial: Trial, root: Node, case: str, warnings: list[str]) -> BuiltTrace:
+    """Build at the most complete level that fits. The size check, the upload and verify each
+    build the trace, so the choice depends on the trial alone."""
+    planned = _plan(root)
+    for level, writer in _levels(planned):
+        notes = [*warnings, level.warning] if level.warning else list(warnings)
+        built = _build(trial, planned, level, writer, case, notes)
+        # The floors may use the headroom up to the limit, or a trial that fit could be cut more.
+        if built.request.ByteSize() <= (
+            REQUEST_LIMIT_BYTES if level.floor else TARGET_REQUEST_BYTES
+        ):
+            break
+    return built
+
+
+def _build(
+    trial: Trial,
+    planned: list[_Planned],
+    level: Level,
+    writer: InputWriter,
+    case: str,
+    warnings: list[str],
+) -> BuiltTrace:
     trace_id = bytes.fromhex(trace_id_hex(trial.uuid))
-    spans = [_span(p, trace_id) for p in _plan(root_node)]
+    spans = [_span(p, trace_id, level, writer) for p in planned]
     start_ns, end_ns = _ns(trial, "start"), _ns(trial, "end")
     for s in spans:  # deterministic times: Harbor's own, never import time
         if s.start_time_unix_nano == 0:
@@ -437,6 +564,7 @@ def build_trace(trial: Trial) -> BuiltTrace:
     root = roots[0]
     # 1. Aggregates (agent, turn, subagent roots) that restate usage their LLM descendants
     #    already carry: keep the numbers as plain metadata and out of the usage attributes.
+    uncounted_tokens = False
     for s in spans:
         if _get(s, KIND) == "LLM":
             continue
@@ -447,6 +575,8 @@ def build_trace(trial: Trial) -> BuiltTrace:
         if any(_get(s, k) is not None for k in TOKEN_KEYS) and any(
             _get(d, TOK_PROMPT) is not None or _get(d, TOK_COMPLETION) is not None for d in desc
         ):
+            in_calls = sum(_get(d, TOK_PROMPT) or 0 for d in desc)
+            uncounted_tokens |= (_get(s, TOK_PROMPT) or 0) > in_calls
             for k in TOKEN_KEYS:
                 v = _remove(s, k)
                 if v is not None:
@@ -455,6 +585,36 @@ def build_trace(trial: Trial) -> BuiltTrace:
             # reported cost when its model-call children supply only tokens.
             if _get(s, COST) is None:
                 _set(s, OP, "invoke_agent")
+    if uncounted_tokens:
+        warnings.append(
+            "reported total prompt tokens exceed what the model calls report; the difference is "
+            "kept in harbor.* metadata only"
+        )
+    # Usage that only Harbor's result recorded goes on the root, as in the minimal trace.
+    recorded = {
+        TOK_PROMPT: trial.n_input_tokens,
+        TOK_COMPLETION: trial.n_output_tokens,
+        TOK_CACHE: trial.n_cache_tokens,
+    }
+    if from_result := (
+        any(recorded.values()) and not any(_get(s, k) for s in spans for k in TOKEN_KEYS)
+    ):
+        for key, count in recorded.items():
+            if count is not None:
+                _set(root, key, count)
+        if not _get(root, "llm.model_name"):  # TraceRoot ignores tokens without a model
+            named = (_get(s, "llm.model_name") for s in spans)
+            if model := trial.model or next(filter(None, named), None):
+                _set(root, "llm.model_name", model)
+        _remove(root, OP)  # sole token carrier: must not be treated as an aggregate
+    # TraceRoot estimates tokens from the text of a model call that reports none. The input is
+    # the whole conversation, so that would invent millions: send zeros instead.
+    for s in spans:
+        if _get(s, KIND) == "LLM" and _get(s, TOK_PROMPT) is _get(s, TOK_COMPLETION) is None:
+            _add(s, TOK_PROMPT, 0)
+            _add(s, TOK_COMPLETION, 0)
+            if not level.floor:
+                _add(s, "harbor.usage_reported", False)
     # 2. Make the trial's recorded cost appear exactly once.
     counted = [c for c in (_get(s, COST) for s in spans) if isinstance(c, (int, float))]
     s_total = float(sum(counted)) if counted else None
@@ -493,6 +653,9 @@ def build_trace(trial: Trial) -> BuiltTrace:
             )
     else:
         case = "none" if case != "fallback" else "fallback"
+    # Other spans carry the cost, so the recorded tokens must not add a list price to it.
+    if from_result and s_total is not None and _get(root, COST) is None:
+        _set(root, COST, 0.0)
     # The trial cost is the authority. An LLM span with no reported cost would otherwise get a
     # list price derived from its tokens on top of it, so pin those to an explicit zero.
     if t_total is not None:

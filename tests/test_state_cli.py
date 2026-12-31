@@ -22,7 +22,7 @@ from traceroot_harbor.state import State, StateBusyError
 from traceroot_harbor.upload import MAX_VERSION_CHANGES, ImportLimitError, import_job
 from traceroot_harbor.verify import DATA, SYNC, VerifyReport, verify_job, verify_partition
 
-from .conftest import write_job
+from .conftest import traj, write_job
 
 
 @pytest.mark.parametrize(
@@ -366,8 +366,6 @@ def test_oversized_second_partition_fails_before_any_api_write(tmp_path):
 
 
 def test_oversized_trace_in_later_partition_fails_before_any_api_call(tmp_path, monkeypatch):
-    from .conftest import traj
-
     job = read_job(
         write_job(
             tmp_path,
@@ -389,6 +387,24 @@ def test_oversized_trace_in_later_partition_fails_before_any_api_call(tmp_path, 
 
     assert api.mock_calls == []
     assert not state.path.exists()
+
+
+def test_long_and_malformed_trials_do_not_stop_the_other_trials(tmp_path):
+    long = traj([None] * 40, None)
+    for step in long["steps"]:
+        step["message"] += "x" * 200_000
+    malformed = {"trajectory_id": "\ud83d", "steps": [{"source": "agent", "message": "x"}]}
+    tasks = {"long": long, "malformed": malformed, "fine": traj([0.1], 0.1)}
+    root = write_job(tmp_path, [{"task": k, "traj": t} for k, t in tasks.items()])
+    job = read_job(root)
+    api = FakeApi(visible=False)
+    state = State(tmp_path / "st", api.host, api.fingerprint, job.id)
+
+    report = import_job(job, build_plan(job), api, state, wait_seconds=0)
+    assert api.posted == 3
+    warnings = [w for p in report.partitions for w in p.warnings]
+    assert len([w for w in warnings if w.startswith("long__") and "trace shortened" in w]) == 1
+    assert len([w for w in warnings if w.startswith("malformed__") and "converted" in w]) == 1
 
 
 def test_trace_size_limit_does_not_block_results_only_imports(tmp_path, monkeypatch):

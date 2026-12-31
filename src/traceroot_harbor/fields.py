@@ -75,7 +75,7 @@ def tool_error(output: str, failed: bool = False) -> str | None:
     deep inside a long log is usually quoted text.
     """
     raw = output.encode("utf-8", "replace")
-    if len(raw) > 2048:  # the same bytes as the converter, so imported statuses hold
+    if len(raw) > 2048:  # the same bytes as before full content, so imported statuses hold
         output = raw[:2034].decode("utf-8", "ignore")
     lines = output.strip().splitlines()
     if failed:
