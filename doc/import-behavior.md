@@ -66,6 +66,44 @@ difference is kept in the `harbor.*` metadata of the agent span and is not count
   viewer or recording URLs) in `artifacts/links.json`, `verifier/links.json`, or
   `agent_result.metadata` inside `result.json`. Symlinks and credential-like keys are ignored.
 
+## Trajectory versions
+
+The importer reads both versions of Harbor's trajectory format:
+
+| File in `agent/` or `steps/*/agent/` | Used |
+| --- | --- |
+| `trajectory.json` (ATIF v1) | Always, when it is readable. |
+| `trajectory.atif.jsonl` (ATIF v2) | When the trial has no readable v1 trajectory. If only some steps have v1, a warning names the others. |
+| `trajectory.atif-e.jsonl` (ATIF v2 events) | Never. A trial with only this file gets the minimal trace and a warning. |
+
+Harbor writes both versions until 2027-03-31 for agents that support both. From 2027-04-01 it
+writes only v2 by default. Version 1 stays available with `harbor run --atif-version 1`. The
+importer prefers v1 because such a trial may already be imported from it. The spans of the two
+files differ, so switching would count usage twice.
+
+From a v2 file, traces also show:
+
+- **Recorded outcomes and times** of model calls and tool calls. A model span lasts as long as the
+  recorded inference time (`duration_ms`). Without that, it covers the whole step, including the
+  tool calls the step made.
+- **Subagents** under the tool call that started them, and model calls that a tool made itself.
+- **Discarded work.** Retries, rewinds, and losing candidates are agent spans named with the
+  reason, such as `retry: claude-code`. Their usage counts only if the recorded trial cost has room
+  for all of them. Otherwise it is kept as `harbor.discarded.*` attributes. Without a recorded trial
+  cost, every real call counts once.
+- **Notes** where the file says that content was shortened, redacted, or stored elsewhere. The
+  importer never opens a path or URL found in a trajectory.
+
+The importer skips unreadable lines with a warning. The trial gets the minimal trace and a warning
+if the v2 file is a symbolic link, is over 128 MiB, has more than 50,000 steps and tool calls, or
+has no readable step. The same happens when the trial needs more than 50,000 spans or does not fit
+one trace even in its smallest form.
+
+**After an upgrade.** Earlier releases imported a trial that has only v2 as one minimal span.
+`verify` reports an incomplete sync for such a job until you run `import` again, which replaces the
+span with the full trace once. TraceRoot meters that second upload again if it is more than 24 hours
+after the first. Going back to an earlier release would make its `verify` report extra spans.
+
 ## Limits
 
 - **Task inputs.** The importer reads `instruction.md` from the task path in `lock.json`.
@@ -95,6 +133,7 @@ difference is kept in the `harbor.*` metadata of the agent span and is not count
   upload limit. The first input of each conversation stays complete, with the whole system prompt.
   So does all content on other spans, such as tool results and answers. A long system prompt in many
   calls can keep a trial over 4 MiB. Such a trial uses the 1 KiB cap.
+  An ATIF v2 branch that stores copies of its parent's steps counts as its own conversation.
 - **Trace size.** A single trial trace must fit the default 16 MiB request limit. The importer
   aims for 15 MiB and shortens a larger trace, with one warning that says how:
   1. Each model input keeps the system prompt, the latest compaction summary, and the newest
@@ -109,7 +148,8 @@ difference is kept in the `harbor.*` metadata of the agent span and is not count
 
   If the last form is still over 16 MiB, use `--no-traces` to import results alone.
 - **Jobs that are already imported.** They keep their shortened content. The importer does not send
-  a trace again. To get the complete content, import the job into a fresh project.
+  a trace again, except when [a v2 trajectory adds spans](#trajectory-versions). To get the
+  complete content, import the job into a fresh project.
 - **Dataset size.** A version accepts at most 1,000 changes. The importer checks every partition's
   case count before writing. Deletions of stale cases also count and are checked at publication.
   The latest version reflects the last job imported into that dataset.

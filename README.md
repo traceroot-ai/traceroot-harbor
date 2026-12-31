@@ -116,8 +116,10 @@ for task, agent, and model setup.
 ## Bring your own harness
 
 Any coding agent or custom harness can use the same import workflow once Harbor
-saves a complete job in its standard format. For detailed traces, write `agent/trajectory.json` in
-each trial using [Harbor's ATIF format](https://docs.harborframework.com/agents/atif).
+saves a complete job in its standard format. For detailed traces, write a trajectory in
+[Harbor's ATIF format](https://docs.harborframework.com/agents/atif) in each trial: v1 as
+`agent/trajectory.json` or v2 as `agent/trajectory.atif.jsonl`. If a trial has both, the importer
+uses v1 (see [import behavior](doc/import-behavior.md#trajectory-versions)).
 
 Run `traceroot-harbor import <job-dir>` for a saved job, or add `--plugin traceroot`
 to `harbor run` to import it automatically when the job finishes. View the results
