@@ -44,6 +44,22 @@ def traj(costs: list[float | None], total: float | None, tokens: bool = True) ->
     }
 
 
+def v2_file(runs: dict[str, tuple[dict[str, Any], list[dict[str, Any]]]]) -> str:
+    """An ATIF v2 file from ``{trajectory id: (trajectory fields, steps)}``."""
+    records: list[dict[str, Any]] = [
+        {
+            "type": "meta",
+            "meta": {"schema_version": "ATIF-v2.0", "document_type": "trajectories"},
+        }
+    ]
+    for run_id, (record, steps) in runs.items():
+        agent = {"name": "a", "version": "1", "model": {"name": "m"}}
+        body = {"agent": agent, **record}
+        records.append({"type": "trajectory", "trajectory_id": run_id, "trajectory": body})
+        records += [{"type": "step", "trajectory_id": run_id, "step": s} for s in steps]
+    return "\n".join(json.dumps(r) for r in records) + "\n"
+
+
 def write_job(
     root: Path,
     trials: list[dict[str, Any]],
