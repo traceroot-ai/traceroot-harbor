@@ -58,6 +58,9 @@ def _sync_job(job_dir: Path) -> None:
     ) as exc:
         logger.warning("TraceRoot import failed: %s. To retry, run %s", exc, retry)
         return
+    for part in report.partitions:
+        for warning in part.warnings:
+            logger.warning("TraceRoot import: %s", warning)
     if verification is None:
         pending = ", ".join(
             trace_id for part in report.partitions for trace_id in part.missing_traces

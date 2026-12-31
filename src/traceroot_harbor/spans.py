@@ -1,26 +1,28 @@
 """Build one OTLP trace per trial and make its usage count exactly once.
 
-Harbor's own converter turns a trajectory into spans. It puts totals on agent spans AND
-per-step values on LLM spans, and TraceRoot adopts the reported cost of every span that is
-not an aggregate, so converter output must be normalized before it is sent.
+A trajectory reader supplies a tree of nodes. Trajectories record totals for the agent AND
+values per step, and TraceRoot adopts the reported cost of every span that is not an aggregate,
+so the usage must be normalized before it is sent.
 """
 
 from __future__ import annotations
 
-import hashlib
 import json
-from dataclasses import dataclass, field
+import re
+from collections.abc import Iterator
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from typing import Any
 
-from harbor_atif2otel.convert import convert_trajectory
-from harbor_atif2otel.ids import sha256_span_id, sha256_trace_id, trajectory_span_seed
 from opentelemetry.proto.collector.trace.v1.trace_service_pb2 import ExportTraceServiceRequest
-from opentelemetry.proto.common.v1.common_pb2 import AnyValue, KeyValue
+from opentelemetry.proto.common.v1.common_pb2 import InstrumentationScope
+from opentelemetry.proto.resource.v1.resource_pb2 import Resource
 from opentelemetry.proto.trace.v1.trace_pb2 import ResourceSpans, ScopeSpans, Span, Status
 
+from .atif_v1 import read_trajectory
 from .ids import trace_id_hex
 from .jobdir import Trial
+from .nodes import Node, span_id
 
 COST = "llm.cost.total"
 TOK_PROMPT = "llm.token_count.prompt"
@@ -35,6 +37,7 @@ OP = "gen_ai.operation.name"
 TOKEN_KEYS = (TOK_PROMPT, TOK_COMPLETION, TOK_TOTAL, TOK_CACHE, TOK_CACHE_WRITE)
 COST_TOLERANCE = 1e-7
 _MAX_ATTR_CHARS = 10240
+_MAX_TOOL_BYTES = 2048
 # Harbor's verifier exceptions whose names do not contain "verifier" (harbor/verifier/verifier.py).
 _VERIFIER_EXCEPTION_TYPES = frozenset(
     {"AddTestsDirError", "RewardFileNotFoundError", "RewardFileEmptyError"}
@@ -54,6 +57,10 @@ class BuiltTrace:
     cost_case: str  # none | A | B | B-residual | B-conflict | fallback
     warnings: list[str] = field(default_factory=list)
 
+    def without_request(self) -> BuiltTrace:
+        """What readback needs. A job keeps this for every trial, but not every request."""
+        return replace(self, request=ExportTraceServiceRequest())
+
 
 def _get(span: Span, key: str) -> Any:
     for kv in span.attributes:
@@ -65,28 +72,43 @@ def _get(span: Span, key: str) -> Any:
 
 def _remove(span: Span, key: str) -> Any:
     value = _get(span, key)
-    kept = [kv for kv in span.attributes if kv.key != key]
-    del span.attributes[:]
-    span.attributes.extend(kept)
+    for i in reversed(range(len(span.attributes))):
+        if span.attributes[i].key == key:
+            del span.attributes[i]
     return value
+
+
+def _add(span: Span, key: str, value: Any) -> None:
+    if value is None:
+        return
+    target = span.attributes.add(key=key).value
+    if isinstance(value, bool):
+        target.bool_value = value
+    elif isinstance(value, int):
+        target.int_value = value
+    elif isinstance(value, float):
+        target.double_value = value
+    else:
+        text = json.dumps(value) if isinstance(value, (dict, list)) else str(value)
+        target.string_value = _clean(text)
 
 
 def _set(span: Span, key: str, value: Any) -> None:
     _remove(span, key)
-    av = AnyValue()
-    if isinstance(value, bool):
-        av.bool_value = value
-    elif isinstance(value, int):
-        av.int_value = value
-    elif isinstance(value, float):
-        av.double_value = value
-    else:
-        av.string_value = str(value)
-    span.attributes.append(KeyValue(key=key, value=av))
+    _add(span, key, value)
+
+
+def _clean(text: str) -> str:
+    """Protobuf refuses a lone surrogate, which JSON allows."""
+    try:
+        text.encode()
+    except UnicodeEncodeError:
+        return text.encode("utf-8", "replace").decode()
+    return text
 
 
 def _sid(*parts: str) -> bytes:
-    return hashlib.sha256(":".join(parts).encode()).digest()[:8]
+    return span_id(":".join(parts))
 
 
 def _dt_to_ns(dt: datetime | None) -> int:
@@ -98,12 +120,10 @@ def _ns(trial: Trial, which: str) -> int:
     return _dt_to_ns(t)
 
 
-def _append_lifecycle_spans(rs: ResourceSpans, root: Span, trial: Trial) -> None:
+def _with_lifecycle_spans(spans: list[Span], root: Span, trial: Trial) -> list[Span]:
     """Structure Harbor lifecycle phases under root:
     root -> [environment_setup, agent_setup, agent_execution -> agent spans, verifier].
     """
-    if not rs.scope_spans:
-        return
     pre_spans: list[Span] = []
     for phase in ("environment_setup", "agent_setup"):
         window = trial.phases.get(phase)
@@ -130,10 +150,7 @@ def _append_lifecycle_spans(rs: ResourceSpans, root: Span, trial: Trial) -> None
     exec_window = trial.phases.get("agent_execution")
     exec_span: Span | None = None
     existing_children = [
-        s
-        for ss in rs.scope_spans
-        for s in ss.spans
-        if s.span_id != root.span_id and s.parent_span_id == root.span_id
+        s for s in spans if s.span_id != root.span_id and s.parent_span_id == root.span_id
     ]
     if exec_window and existing_children:
         e_start = _dt_to_ns(exec_window[0]) or root.start_time_unix_nano
@@ -225,140 +242,7 @@ def _append_lifecycle_spans(rs: ResourceSpans, root: Span, trial: Trial) -> None
             _set(v_span, "traceroot.span.metadata", json.dumps(v_meta, ensure_ascii=False))
         post_spans.append(v_span)
 
-    if pre_spans or exec_span or post_spans:
-        first_spans = list(rs.scope_spans[0].spans)
-        reordered = [first_spans[0], *pre_spans]
-        if exec_span is not None:
-            reordered.append(exec_span)
-        reordered.extend(first_spans[1:])
-        reordered.extend(post_spans)
-        del rs.scope_spans[0].spans[:]
-        rs.scope_spans[0].spans.extend(reordered)
-
-
-def _as_dict(value: Any) -> dict[str, Any]:
-    return value if isinstance(value, dict) else {}
-
-
-def _pos_int(value: Any) -> int | None:
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    n = int(value)
-    return n if n >= 0 else None
-
-
-def _build_obs_map(steps: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
-    obs_map: dict[str, dict[str, Any]] = {}
-    for step in steps:
-        obs = step.get("observation")
-        if not isinstance(obs, dict):
-            continue
-        for res in obs.get("results") or []:
-            if isinstance(res, dict) and isinstance(res.get("source_call_id"), str):
-                obs_map[res["source_call_id"]] = res
-    return obs_map
-
-
-def _is_tool_error(obs: dict[str, Any], output_text: str) -> str | None:
-    extra = _as_dict(obs.get("extra"))
-    if obs.get("is_error") is True or extra.get("is_error") is True:
-        first = (output_text.strip().splitlines() or ["tool error"])[0]
-        return first[:300]
-    low = output_text.lower()
-    if "[error] tool reported failure" in low:
-        first = (output_text.strip().splitlines() or ["tool reported failure"])[0]
-        return first[:300]
-    stripped = output_text.lstrip()
-    if stripped.startswith(
-        (
-            "Error executing tool",
-            "Error:",
-            "ECONNRESET",
-            "ETIMEDOUT",
-            "ECONNREFUSED",
-            "Traceback (most recent call last)",
-        )
-    ):
-        return stripped.splitlines()[0][:300]
-    return None
-
-
-def _summarize_tool_calls(tool_calls: list[dict[str, Any]]) -> str:
-    items = [
-        {"tool": tc.get("function_name", "unknown_tool"), "arguments": tc.get("arguments", {})}
-        for tc in tool_calls
-        if isinstance(tc, dict)
-    ]
-    return json.dumps(items, ensure_ascii=False)[:_MAX_ATTR_CHARS]
-
-
-def _enrich_trajectory_spans(
-    rs: ResourceSpans, trajectory: dict[str, Any], trace_seed: str
-) -> None:
-    """Enrich converted ATIF spans with tool-call LLM outputs, cache_write/reasoning tokens,
-    stop_reason, LLM->TOOL nesting, and TOOL error status."""
-    steps_raw = trajectory.get("steps")
-    if not isinstance(steps_raw, list):
-        return
-    steps = [s for s in steps_raw if isinstance(s, dict)]
-    active_steps = [s for s in steps if not s.get("is_copied_context")] or steps
-    obs_map = _build_obs_map(active_steps)
-
-    trace_id_str = sha256_trace_id(trace_seed).hex()
-    span_seed_base = trajectory_span_seed(trajectory, trace_id_str)
-    by_id: dict[bytes, Span] = {s.span_id: s for ss in rs.scope_spans for s in ss.spans}
-
-    for step_idx, step in enumerate(active_steps):
-        if step.get("source") != "agent":
-            continue
-        tool_calls = [tc for tc in (step.get("tool_calls") or []) if isinstance(tc, dict)]
-        llm_span = by_id.get(sha256_span_id(f"{span_seed_base}:llm:{step_idx}"))
-        if llm_span is not None:
-            # 1. Populate output.value when an LLM step emits only tool calls (no assistant text).
-            cur_out = _get(llm_span, "output.value")
-            if (cur_out is None or cur_out == "") and tool_calls:
-                _set(llm_span, "output.value", _summarize_tool_calls(tool_calls))
-
-            # 2. Extract cache_write / cache_write_1h / reasoning tokens and stop_reason.
-            metrics = _as_dict(step.get("metrics"))
-            m_extra = _as_dict(metrics.get("extra"))
-            cache_write = _pos_int(m_extra.get("cache_creation_input_tokens"))
-            if cache_write is not None:
-                _set(llm_span, TOK_CACHE_WRITE, cache_write)
-            cache_creation = _as_dict(m_extra.get("cache_creation"))
-            cache_write_1h = _pos_int(cache_creation.get("ephemeral_1h_input_tokens"))
-            if cache_write_1h:
-                _set(llm_span, TOK_CACHE_WRITE_1H, cache_write_1h)
-            out_details = _as_dict(m_extra.get("output_tokens_details"))
-            reasoning_tok = _pos_int(out_details.get("thinking_tokens")) or _pos_int(
-                out_details.get("reasoning_tokens")
-            )
-            if reasoning_tok:
-                _set(llm_span, TOK_REASONING, reasoning_tok)
-
-            s_extra = _as_dict(step.get("extra"))
-            stop_reason = s_extra.get("stop_reason")
-            if isinstance(stop_reason, str) and stop_reason:
-                _set(llm_span, "llm.stop_reason", stop_reason)
-
-            reasoning_content = step.get("reasoning_content")
-            if isinstance(reasoning_content, str) and reasoning_content.strip():
-                _set(llm_span, "llm.reasoning", reasoning_content[:_MAX_ATTR_CHARS])
-
-        # 3. Nest each step's TOOL spans under its LLM span and mark failed TOOL spans.
-        for tc_idx, tc in enumerate(tool_calls):
-            tool_span = by_id.get(sha256_span_id(f"{span_seed_base}:tool:{step_idx}:{tc_idx}"))
-            if tool_span is None:
-                continue
-            if llm_span is not None:
-                tool_span.parent_span_id = llm_span.span_id
-            call_id = tc.get("tool_call_id")
-            obs = obs_map.get(call_id, {}) if isinstance(call_id, str) else {}
-            out_val = _get(tool_span, "output.value")
-            out_str = out_val if isinstance(out_val, str) else ""
-            if err_msg := _is_tool_error(obs, out_str):
-                tool_span.status.code = Status.STATUS_CODE_ERROR
-                tool_span.status.message = err_msg
+    return [spans[0], *pre_spans, *([exec_span] if exec_span else []), *spans[1:], *post_spans]
 
 
 def _descendants(span_id: bytes, children: dict[bytes, list[Span]]) -> list[Span]:
@@ -371,58 +255,154 @@ def _descendants(span_id: bytes, children: dict[bytes, list[Span]]) -> list[Span
     return out
 
 
-def _trial_span(trial: Trial) -> Span:
-    start, end = _ns(trial, "start"), _ns(trial, "end")
-    span = Span(
-        trace_id=bytes.fromhex(trace_id_hex(trial.uuid)),
-        span_id=_sid(trial.uuid, "root"),
-        name=trial.agent_name,
-        kind=Span.SPAN_KIND_INTERNAL,
-        start_time_unix_nano=start,
-        end_time_unix_nano=max(start, end),
-        status=Status(code=Status.STATUS_CODE_OK),
+def _trial_node(trial: Trial) -> Node:
+    start = _ns(trial, "start")
+    return Node(
+        "AGENT",
+        f"{trial.uuid}:root",
+        trial.agent_name,
+        start,
+        max(start, _ns(trial, "end")),
+        input=trial.task_name,
+        attrs={"llm.model_name": trial.model or None},
     )
-    _set(span, KIND, "AGENT")
-    if trial.model:
-        _set(span, "llm.model_name", trial.model)
-    _set(span, "input.value", trial.task_name)
+
+
+def _fallback(trial: Trial) -> Node:
+    node = _trial_node(trial)
+    node.output = "no trajectory recorded for this trial"
+    node.usage.prompt = trial.n_input_tokens
+    node.usage.completion = trial.n_output_tokens
+    node.usage.cache_read = trial.n_cache_tokens
+    return node
+
+
+def _read(trial: Trial) -> Node:
+    """The trial's trajectories as one tree. Step trajectories share one trial root."""
+    if trial.step_trajectories:
+        root = _trial_node(trial)
+        for index, name, trajectory in trial.step_trajectories:
+            node, _ = read_trajectory(trajectory, f"{trial.uuid}:step:{index}")
+            node.name = name
+            node.attrs["harbor.step_index"] = index
+            root.children.append(node)
+        return root
+    trajectory, siblings = trial.trajectory or {}, trial.subagent_trajectories
+    if siblings and not trajectory.get("subagent_trajectories"):
+        trajectory = {**trajectory, "subagent_trajectories": siblings}
+    return read_trajectory(trajectory, trial.uuid)[0]
+
+
+@dataclass
+class _Planned:
+    """A node with its place in the trace and its content."""
+
+    node: Node
+    parent: bytes
+    nested: bool  # inside a tool call, so in a subagent
+    contents: list[tuple[str, str]]
+
+
+def _plan(root: Node) -> list[_Planned]:
+    planned: list[_Planned] = []
+    stack: list[tuple[Node, Node | None, bytes, bool]] = [(root, None, b"", False)]
+    while stack:
+        node, parent, parent_id, nested = stack.pop()
+        planned.append(_Planned(node, parent_id, nested, list(_contents(node, parent, nested))))
+        inside = nested or node.kind == "TOOL"
+        for child in reversed(node.children):
+            # Tool calls of a subagent have always been next to the model call, not below it.
+            beside = nested and node.kind == "LLM"
+            stack.append((child, node, parent_id if beside else span_id(node.seed), inside))
+    return planned
+
+
+def _contents(node: Node, parent: Node | None, nested: bool) -> Iterator[tuple[str, str]]:
+    """The content attributes, cut and escaped as in the traces that are already imported."""
+    is_turn = node.kind == "AGENT" and parent is not None and parent.kind == "AGENT"
+    if node.kind == "CHAIN" or (is_turn and "harbor.step_index" not in node.attrs):
+        return
+    limit = _MAX_TOOL_BYTES if node.kind == "TOOL" else _MAX_ATTR_CHARS
+    text = node.input or ""
+    if node.context:
+        turn = node.context.turn[: node.context.turn_length]
+        text = json.dumps([{"role": m.role, "content": m.content} for m in turn])
+    yield "input.value", _cut(_ascii(text) if node.kind == "TOOL" else text, limit)
+    tools = [c for c in node.children if c.kind == "TOOL"]
+    if node.kind == "LLM" and not node.output and tools and not nested:
+        yield "output.value", _tool_calls_text(tools)[:_MAX_ATTR_CHARS]
+    elif node.output is not None:
+        yield "output.value", _cut(node.output, limit)
+    for key, text in node.text_attrs.items():
+        if key.startswith("llm.tools."):
+            yield key, _cut(_ascii(text), _MAX_TOOL_BYTES)
+        elif key == "llm.reasoning":
+            yield "metadata.reasoning_content", _cut(text, limit)
+            if not nested:
+                yield key, text[:_MAX_ATTR_CHARS]
+
+
+def _ascii(text: str) -> str:
+    if text[:1] != "{":
+        return text
+    return re.sub(r"[^ -~]+", lambda m: json.dumps(m[0])[1:-1], text)
+
+
+def _cut(text: str, limit: int) -> str:
+    raw = text.encode("utf-8", "replace")
+    if len(raw) <= limit:
+        return text
+    suffix = "...[truncated]"
+    return raw[: limit - len(suffix)].decode("utf-8", "ignore") + suffix
+
+
+def _tool_calls_text(tools: list[Node]) -> str:
+    items = []
+    for tool in tools:
+        text = tool.input or ""
+        try:
+            arguments = json.loads(text) if text[:1] in ("{", "[") else text
+        except ValueError:
+            arguments = text
+        items.append({"tool": tool.name, "arguments": arguments})
+    return json.dumps(items, ensure_ascii=False)
+
+
+def _span(planned: _Planned, trace_id: bytes) -> Span:
+    node, usage = planned.node, planned.node.usage
+    status = Status(code=Status.STATUS_CODE_OK)
+    if node.error is not None and not planned.nested:
+        status = Status(code=Status.STATUS_CODE_ERROR, message=_clean(node.error))
+    span = Span(
+        trace_id=trace_id,
+        span_id=span_id(node.seed),
+        parent_span_id=planned.parent,
+        name=_clean(node.name),
+        kind=Span.SPAN_KIND_INTERNAL,
+        start_time_unix_nano=node.start,
+        end_time_unix_nano=node.end,
+        status=status,
+    )
+    _add(span, KIND, node.kind)
+    for key, value in node.attrs.items():
+        _add(span, key, value)
+    for key, value in (
+        (TOK_PROMPT, usage.prompt),
+        (TOK_COMPLETION, usage.completion),
+        (TOK_TOTAL, usage.total),
+        (TOK_CACHE, usage.cache_read),
+        (COST, usage.cost),
+    ):
+        _add(span, key, value)
+    if not planned.nested:  # never sent for subagents
+        _add(span, TOK_CACHE_WRITE, usage.cache_write)
+        _add(span, TOK_CACHE_WRITE_1H, usage.cache_write_1h)
+        _add(span, TOK_REASONING, usage.reasoning)
+    else:
+        _remove(span, "llm.stop_reason")
+    for key, text in planned.contents:
+        _add(span, key, text)
     return span
-
-
-def _fallback(trial: Trial) -> ResourceSpans:
-    span = _trial_span(trial)
-    _set(span, "output.value", "no trajectory recorded for this trial")
-    if trial.n_input_tokens is not None:
-        _set(span, TOK_PROMPT, trial.n_input_tokens)
-    if trial.n_output_tokens is not None:
-        _set(span, TOK_COMPLETION, trial.n_output_tokens)
-    if trial.n_cache_tokens is not None:
-        _set(span, TOK_CACHE, trial.n_cache_tokens)
-    return ResourceSpans(scope_spans=[ScopeSpans(spans=[span])])
-
-
-def _convert_trial_steps(trial: Trial) -> ResourceSpans:
-    """Place step trajectories under one trial root while preserving each subtree."""
-    root = _trial_span(trial)
-    resource_spans = ResourceSpans()
-    for index, name, trajectory in trial.step_trajectories:
-        step_seed = f"{trial.uuid}:step:{index}"
-        converted = convert_trajectory(
-            trajectory, trace_seed=step_seed, service_name="harbor"
-        )
-        _enrich_trajectory_spans(converted, trajectory, step_seed)
-        if not resource_spans.scope_spans:
-            resource_spans.resource.CopyFrom(converted.resource)
-            resource_spans.scope_spans.add(scope=converted.scope_spans[0].scope, spans=[root])
-        for scope in converted.scope_spans:
-            for span in scope.spans:
-                span.trace_id = root.trace_id
-                if not span.parent_span_id:
-                    span.parent_span_id = root.span_id
-                    span.name = name
-                    _set(span, "harbor.step_index", index)
-        resource_spans.scope_spans.extend(converted.scope_spans)
-    return resource_spans
 
 
 def build_trace(trial: Trial) -> BuiltTrace:
@@ -436,19 +416,14 @@ def build_trace(trial: Trial) -> BuiltTrace:
     """
     warnings: list[str] = []
     case = "none"
-    if trial.step_trajectories:
-        rs = _convert_trial_steps(trial)
-    elif trial.trajectory:
-        traj = dict(trial.trajectory)
-        if trial.subagent_trajectories and not traj.get("subagent_trajectories"):
-            traj["subagent_trajectories"] = trial.subagent_trajectories
-        rs = convert_trajectory(traj, trace_seed=trial.uuid, service_name="harbor")
-        _enrich_trajectory_spans(rs, traj, trial.uuid)
+    if trial.step_trajectories or trial.trajectory:
+        root_node = _read(trial)
     else:
-        rs = _fallback(trial)
+        root_node = _fallback(trial)
         case = "fallback"
         warnings.append("no trajectory: minimal trace carries the trial's recorded usage")
-    spans = [s for ss in rs.scope_spans for s in ss.spans]
+    trace_id = bytes.fromhex(trace_id_hex(trial.uuid))
+    spans = [_span(p, trace_id) for p in _plan(root_node)]
     start_ns, end_ns = _ns(trial, "start"), _ns(trial, "end")
     for s in spans:  # deterministic times: Harbor's own, never import time
         if s.start_time_unix_nano == 0:
@@ -508,7 +483,7 @@ def build_trace(trial: Trial) -> BuiltTrace:
             )
             _set(extra, KIND, "LLM")
             _set(extra, COST, float(t_total - s_total))
-            rs.scope_spans[0].spans.append(extra)
+            spans.append(extra)
             case = "B-residual"
             warnings.append("step costs sum below the trial cost; residual added as one span")
         else:
@@ -547,17 +522,23 @@ def build_trace(trial: Trial) -> BuiltTrace:
     if trial.rewards:
         root_meta["rewards"] = trial.rewards
     _set(root, "traceroot.span.metadata", json.dumps(root_meta, ensure_ascii=False))
-    _append_lifecycle_spans(rs, root, trial)
-    if trial.exceptions:
+    without_phases = len(spans)
+    spans = _with_lifecycle_spans(spans, root, trial)
+    # With phase spans the root has always been sent as OK. Changing that is a separate fix.
+    if trial.exceptions and len(spans) == without_phases:
         root.status.code = Status.STATUS_CODE_ERROR
         root.status.message = ", ".join(trial.exception_types)[:500]
-    all_spans = [s for ss in rs.scope_spans for s in ss.spans]
-    final = [c for c in (_get(s, COST) for s in all_spans) if isinstance(c, (int, float))]
-    request = ExportTraceServiceRequest(resource_spans=[rs])
+    final = [c for c in (_get(s, COST) for s in spans) if isinstance(c, (int, float))]
+    resource = Resource()
+    resource.attributes.add(key="service.name").value.string_value = "harbor"
+    scope = ScopeSpans(scope=InstrumentationScope(name="traceroot-harbor"), spans=spans)
+    request = ExportTraceServiceRequest(
+        resource_spans=[ResourceSpans(resource=resource, scope_spans=[scope])]
+    )
     return BuiltTrace(
         request,
         trace_id_hex(trial.uuid),
-        len(all_spans),
+        len(spans),
         float(sum(final)) if final else None,
         case,
         warnings,

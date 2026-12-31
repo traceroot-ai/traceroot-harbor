@@ -184,6 +184,8 @@ def _print_import(out: dict[str, Any], vr: VerifyReport | None, as_json: bool) -
         f"sync: {'complete' if out['sync']['complete'] else 'incomplete'}\n"
         f"evaluation: {json.dumps(out['evaluation'], sort_keys=True)}"
     )
+    for warning in out["warnings"]:
+        print(f"warning: {warning}", file=sys.stderr)
     if vr is not None:
         _print_checks(vr)
 
