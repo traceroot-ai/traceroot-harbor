@@ -27,7 +27,10 @@ def _is_credential_key(key: Any, value: Any) -> bool:
     if not any(s in low for s in _SECRET):
         return False
     words = set(re.split(r"[^a-z0-9]+", low))
-    is_number = isinstance(value, (int, float, bool))
+    is_number = isinstance(value, (int, float, bool)) or (
+        # Harbor stores env values as text, so MAX_THINKING_TOKENS=8000 is saved as "8000".
+        "tokens" in words and isinstance(value, str) and value.strip().isdecimal()
+    )
     return not (is_number and words & _COUNTERS)
 
 

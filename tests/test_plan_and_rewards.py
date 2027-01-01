@@ -162,6 +162,35 @@ def test_redact_counter_exemption_is_by_whole_word_and_numeric_only():
     assert all(out[k] == REDACTED for k in out if k != "max_tokens")
 
 
+def test_redact_keeps_token_limits_saved_as_text():
+    from traceroot_harbor.plan import REDACTED, redact
+
+    limits = {"MAX_THINKING_TOKENS": "8000", "CLAUDE_CODE_MAX_OUTPUT_TOKENS": "32000"}
+    assert redact({"env": limits}) == {"env": limits}
+    secrets = {
+        "MAX_THINKING_TOKENS": "PLACEHOLDER",
+        "AUTH_TOKENS": "12345678",
+        "MAX_TOKEN": "12345678",
+        "LIMIT_PASSWORD": "12345678",
+    }
+    assert redact(secrets) == dict.fromkeys(secrets, REDACTED)
+
+
+@pytest.mark.parametrize("n_samples", [1, 2])
+def test_agents_that_differ_only_in_a_text_token_limit_get_separate_runs(tmp_path, n_samples):
+    trials = [{"task": "a", "rewards": {"reward": r}} for r in (1, 0) for _ in range(n_samples)]
+    job = read_job(write_job(tmp_path, trials, n_samples=n_samples))
+    for t in job.trials:
+        assert t.rewards is not None
+        limit = "8000" if t.rewards["reward"] else "1000"
+        t.agent_config = {"name": "a", "env": {"MAX_THINKING_TOKENS": limit}}
+    means = {
+        p.metadata["agent_config"]["env"]["MAX_THINKING_TOKENS"]: p.expected["reward_valid_mean"]
+        for p in build_plan(job).partitions
+    }
+    assert means == {"8000": {"reward": 1.0}, "1000": {"reward": 0.0}}
+
+
 def test_secret_in_agent_config_never_reaches_plan_output_or_metadata(tmp_path):
     job = read_job(write_job(tmp_path, [{"task": "a", "rewards": {"reward": 1}}]))
     job.trials[0].agent_config = {"credentials": {"token": "PLACEHOLDER-SECRET"}}

@@ -3,7 +3,9 @@
 ## Identity
 
 Each job creates one run per combination of dataset version, agent name and version, model,
-and agent configuration.
+and agent configuration. Settings whose names look like credentials are hidden first, so
+agents that differ only in a hidden setting share a run. Whole-number token limits such as
+`MAX_THINKING_TOKENS` are kept.
 Each run stays pinned to its dataset version. Run IDs use Harbor's job ID, falling back to
 the configured job name and then the directory name. In that last case, renaming the directory
 changes the run ID.
